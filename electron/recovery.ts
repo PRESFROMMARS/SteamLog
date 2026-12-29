@@ -3,16 +3,23 @@ import {ledgerPath} from './ledger-path';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import {Ledger,LedgerUpgradeBackupError,LedgerVersionError} from './database';
+import {Ledger,LEDGER_SCHEMA_VERSION,LedgerUpgradeBackupError,LedgerVersionError} from './database';
 import {sealSnapshot,validateBackup} from './backup';
 import {contained,syncFile} from './paths';
+import {assertFillingBarcodeRegistry} from './filling-inventory';
 
 function checkExistingLedger(file:string){
  if(fs.statSync(file).size===0)throw Error('当前账本文件为空。');
  const db=new Database(file,{readonly:true,fileMustExist:true});
  try{
+  const version=Number(db.pragma('user_version',{simple:true}));
+  if(version>LEDGER_SCHEMA_VERSION)throw new LedgerVersionError();
   const schema=db.prepare("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('products','transactions','settings')").pluck().get();
   if(schema!==3)throw Error('当前文件缺少 SteamLog 账本的核心数据表。');
+  if(db.pragma('quick_check(1)',{simple:true})!=='ok')throw Error('当前账本未通过 SQLite 数据页完整性检查。');
+  if(version>=11)assertFillingBarcodeRegistry(db);
+  if(version>=12&&!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='filling_sale_lots'").get())
+   throw Error('当前账本缺少馅料批次与销售关联表。');
  }finally{db.close();}
 }
 
@@ -23,7 +30,7 @@ export async function openWithRecovery(runtimeRoot:string,projectRoot:string,cho
  const directory=path.join(runtimeRoot,'backups');
  const legacy=path.join(runtimeRoot,'steamlog.sqlite3');
  let candidates:string[]|undefined;
- const availableBackups=()=>candidates??=(fs.existsSync(directory)?fs.readdirSync(directory).filter(n=>/^\d{13}_[a-z0-9-]+_[a-f0-9-]+\.db$/.test(n)).sort().reverse():[]);
+ const availableBackups=()=>candidates??=(fs.existsSync(directory)?fs.readdirSync(directory).filter(n=>/^\d{13}_[a-z0-9-]+_(?:\d{4}-\d{2}-\d{2}--)?[a-f0-9-]+\.db$/.test(n)).sort().reverse():[]);
  try{
   if(fs.existsSync(main))checkExistingLedger(main);
   else if([main,legacy].some(file=>fs.existsSync(file+'-wal')||fs.existsSync(file+'-shm'))||fs.existsSync(path.join(runtimeRoot,'ledger-migration.json'))||availableBackups().length)

@@ -3,13 +3,15 @@ import {ledgerPath} from './ledger-path';
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {Worker} from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import {businessTime,Ledger,LEDGER_SCHEMA_VERSION} from './database';
 import {contained,durableJSON,syncFile,syncDirectory} from './paths';
-import {accessibleMirror,configuredMirror,saveMirror} from './mirror';
+import {accessibleMirror,configuredMirror,saveMirror,writeMirror,type MirrorConfig} from './mirror';
 import {CLOSEOUT_BACKUP_DAYS,type BackupEntry,type BackupTrigger,type SystemInfo} from './types';
 import {validDate} from './ranges';
 import {saveCloseoutCheckpoint,type CloseoutCheckpoint} from './closeout-checkpoint';
+import {assertFillingBarcodeRegistry} from './filling-inventory';
 const automatic=new Set<BackupTrigger>(['startup','auto-100','shutdown']);
 const pattern=/^(\d{13})_(startup|auto-100|manual|shutdown|pre-restore-safety|pre-clear-safety|pre-demo-safety|pre-timezone-safety|pre-upgrade-safety|closeout)_(?:(\d{4}-\d{2}-\d{2})--)?[a-f0-9-]+\.db$/;
 /** Completed snapshots use rollback-journal mode so each backup is a standalone file. */
@@ -38,8 +40,58 @@ export function validateBackup(file:string){
   if(version>=5)for(const [table,columns] of Object.entries({preparation_days:['business_date','status','completed','updated_at'],preparation_items:['business_date','product_id','stockout','prepared','remaining','updated_at']})){
    const found=(db.pragma(`table_info(${table})`) as {name:string}[]).map(c=>c.name);if(columns.some(c=>!found.includes(c)))throw Error('备份缺少完整的备货记录，不能恢复，请选择其他备份。');
   }
+  if(version>=8)for(const [table,columns] of Object.entries({
+   filling_types:['id','name','barcode'],filling_products:['product_id','filling_id'],
+   filling_lots:['id','filling_id','received_at','received_bags','sealed_bags','first_sale_id',...(version===8?['staged_at']:[]),...(version>=10?['source','sale_eligible']:[])],
+   filling_openings:['id','lot_id','bags','opened_at'],
+   filling_alerts:['id','filling_id','level','created_at','resolved_at'],
+   ...(version>=10?{
+    filling_movements:['id','filling_id','kind','delta','before_bags','after_bags','created_at','reason','operator','reverses_id'],
+    filling_movement_lots:['movement_id','lot_id','delta']
+   }:{}),
+   ...(version>=11?{filling_barcodes:['barcode','filling_id']}:{}),
+   ...(version>=12?{filling_sale_lots:['sale_id','lot_id','opening_id']}:{})
+  })){
+   const found=(db.pragma(`table_info(${table})`) as {name:string}[]).map(c=>c.name);
+   if(columns.some(c=>!found.includes(c)))throw Error('备份缺少完整的馅料库存记录，不能恢复，请选择其他备份。');
+  }
+  if(version>=8){
+   const required:[string,string,string,string?][]=[
+    ['filling_lots','first_sale_id','transactions','SET NULL'],['filling_lots','filling_id','filling_types'],
+    ['filling_products','product_id','products'],['filling_products','filling_id','filling_types'],
+    ['filling_openings','lot_id','filling_lots'],['filling_alerts','filling_id','filling_types']
+   ];
+   if(version>=10)required.push(
+    ['filling_movements','filling_id','filling_types'],['filling_movements','reverses_id','filling_movements'],
+    ['filling_movement_lots','movement_id','filling_movements'],['filling_movement_lots','lot_id','filling_lots']
+   );
+   if(version>=11)required.push(['filling_barcodes','filling_id','filling_types']);
+   if(version>=12)required.push(
+    ['filling_sale_lots','sale_id','transactions','CASCADE'],['filling_sale_lots','lot_id','filling_lots'],
+    ['filling_sale_lots','opening_id','filling_movements']
+   );
+   for(const [owner,from,table,onDelete] of required){
+    const keys=db.pragma(`foreign_key_list(${owner})`) as {table:string;from:string;to:string;on_delete:string}[];
+    if(!keys.some(key=>key.from===from&&key.table===table&&key.to==='id'&&(!onDelete||onDelete===key.on_delete)))
+     throw Error('备份缺少馅料库存关联保护，不能恢复，请选择其他备份。');
+   }
+  }
+  if(version>=11)assertFillingBarcodeRegistry(db);
   return version;
  }finally{db.close();}
+}
+// Full integrity and foreign-key checks on a large file can otherwise block the
+// scanner loop. If the worker cannot load, repeat the full verification locally.
+export async function checkSnapshot(file:string){
+ if(fs.statSync(file).size<2*1024*1024)return validateBackup(file);
+ const result=await new Promise<{version:number}|{error:string}>((resolve,reject)=>{
+  const worker=new Worker(path.join(__dirname,'backup-check.js'),{workerData:file});
+  worker.once('message',resolve);
+  worker.once('error',reject);
+  worker.once('exit',()=>reject(Error('备份检查进程意外退出。')));
+ }).catch(()=>({version:validateBackup(file)}));
+ if('error' in result)throw Error(result.error);
+ return result.version;
 }
 /** Incomplete restore always rolls back before the application opens SQLite. */
 export function recoverInterruptedRestore(runtimeRoot:string){
@@ -52,7 +104,7 @@ export function recoverInterruptedRestore(runtimeRoot:string){
 }
 export class BackupService {
  private tail:Promise<unknown>=Promise.resolve();private pending=0;private lastAutoCounter=0;
- backupError:string|null=null;mirrorError:string|null=null;closeoutCleanupError:string|null=null;lastBackup:string|null=null;maintenance=false;integrity='尚未校验';
+ backupError:string|null=null;mirrorError:string|null=null;backupCleanupError:string|null=null;closeoutCleanupError:string|null=null;lastBackup:string|null=null;maintenance=false;integrity='尚未校验';
  readonly directory:string;
  constructor(readonly runtimeRoot:string,readonly projectRoot:string,private getLedger:()=>Ledger,private changed:()=>void=()=>{}){this.directory=contained(projectRoot,path.join(runtimeRoot,'backups'));this.resetCounter();}
  private setting(key:string){return (this.getLedger().db.prepare('SELECT value FROM settings WHERE key=?').get(key) as {value:string}|undefined)?.value??'';}
@@ -73,13 +125,43 @@ export class BackupService {
  info():SystemInfo {
   const ledger=this.getLedger(),backups=this.list();
   return {runtimeRoot:this.runtimeRoot,databasePath:ledger.db.name,backups,mirrorPath:this.mirrorPath(),mirrorError:this.mirrorError,
-   backupError:this.backupError,closeoutCleanupError:this.closeoutCleanupError,lastBackup:this.lastBackup??backups[0]?.createdAt??null,
+   backupError:this.backupError,backupCleanupError:this.backupCleanupError,closeoutCleanupError:this.closeoutCleanupError,lastBackup:this.lastBackup??backups[0]?.createdAt??null,
    busy:this.pending>0,maintenance:this.maintenance,transactionCount:Number(ledger.db.prepare('SELECT count(*) FROM transactions').pluck().get()),
    demoSeeded:this.setting('demo_seeded')==='1',integrity:this.integrity,debounceMs:Number(this.setting('scan_debounce_ms'))||0,
    schemaVersion:Number(ledger.db.pragma('user_version',{simple:true}))};
  }
  private mirrorPath(){try{return configuredMirror(this.runtimeRoot)?.folder??'';}catch(error){this.mirrorError=readableError(error);return '';}}
- setMirror(folder:string){saveMirror(this.runtimeRoot,this.projectRoot,folder);this.mirrorError=null;this.changed();}
+ private get mirrorJournal(){return path.join(this.runtimeRoot,'mirror-pending.json');}
+ private unfinished(config:MirrorConfig):string[]{
+  if(!fs.existsSync(this.mirrorJournal))return [];
+  const previous=JSON.parse(fs.readFileSync(this.mirrorJournal,'utf8'));
+  if(previous?.device!==config.device||previous.inode!==config.inode||previous.folder!==config.folder)return [];
+  return previous.files.filter((name:unknown)=>typeof name==='string'&&pattern.test(name));
+ }
+ private checkMirror(){
+  try{
+   const config=configuredMirror(this.runtimeRoot);
+   this.mirrorError=null;
+   if(!config)return;
+   accessibleMirror(config);
+   if(this.unfinished(config).length)this.mirrorError='上次 U 盘副本未确认完成，请点“立即备份”重新校验。';
+  }catch(error){this.mirrorError=readableError(error);}
+ }
+ setMirror(folder:string){saveMirror(this.runtimeRoot,this.projectRoot,folder);this.checkMirror();this.changed();}
+ private async copyMirror(config:MirrorConfig,file:string){
+  // Persist the attempt before touching removable media. A crash or unplug
+  // must remain visible even when startup can reuse today's local snapshot.
+  const prior=this.unfinished(config);
+  durableJSON(this.mirrorJournal,{...config,files:[...prior,path.basename(file)]});
+  await writeMirror(config,file);
+  // Only our tracked temporary files, on the very same directory identity,
+  // after a replacement has passed readback. Never sweep a shared drive.
+  for(const name of prior){
+   const partial=path.join(accessibleMirror(config),name+'.partial');
+   if(fs.lstatSync(partial,{throwIfNoEntry:false})?.isFile())fs.unlinkSync(partial);
+  }
+  fs.unlinkSync(this.mirrorJournal);
+ }
  backup(trigger:BackupTrigger,closeout?:CloseoutCheckpoint):Promise<BackupEntry>{
   this.pending++;
   const operation=this.tail.then(()=>this.perform(trigger,closeout)).finally(()=>{this.pending--;this.changed();});
@@ -94,17 +176,21 @@ export class BackupService {
   const filename=`${Date.now()}_${trigger}_${tag}${randomUUID()}.db`,file=contained(this.projectRoot,path.join(this.directory,filename)),partial=file+'.partial';
   try{
    fs.mkdirSync(path.dirname(file),{recursive:true});
-   await this.getLedger().db.backup(partial);sealSnapshot(partial,closeout);validateBackup(partial);syncFile(partial);fs.renameSync(partial,file);syncDirectory(this.directory);
+   await this.getLedger().db.backup(partial);sealSnapshot(partial,closeout);await checkSnapshot(partial);syncFile(partial);fs.renameSync(partial,file);syncDirectory(this.directory);
    this.integrity='ok';this.lastBackup=new Date().toISOString();this.backupError=null;
    this.mirrorError=null;
-   try{const config=configuredMirror(this.runtimeRoot);if(config){const folder=accessibleMirror(config),destination=path.join(folder,filename);await fs.promises.copyFile(file,destination+'.partial',fs.constants.COPYFILE_EXCL);syncFile(destination+'.partial');accessibleMirror(config);fs.renameSync(destination+'.partial',destination);}}
+   try{const config=configuredMirror(this.runtimeRoot);if(config)await this.copyMirror(config,file);}
    catch(error){this.mirrorError=readableError(error);}
 
    const saved=this.list();
    const entry=saved.find(e=>e.filename===filename);
    if(!entry)throw Error('刚创建的备份已不在备份目录，请检查文件夹后重试。');
    const old=saved.filter(e=>automatic.has(e.trigger)&&e.filename!==filename).slice(automatic.has(trigger)?39:40);
-   for(const expired of old)fs.rmSync(path.join(this.directory,expired.filename),{force:true});
+   this.backupCleanupError=null;
+   for(const expired of old){
+    try{fs.rmSync(path.join(this.directory,expired.filename),{force:true});}
+    catch(error){this.backupCleanupError=readableError(error);}
+   }
    if(entry.closeoutDate)this.pruneCloseouts(saved,entry);
    return entry;
   }catch(error){
@@ -128,6 +214,8 @@ export class BackupService {
   }
  }
  async startup(now=new Date()){
+  this.checkMirror();
+  this.changed();
   const today=businessTime(now).date;
   for(const entry of this.list()){
    if(entry.trigger==='pre-upgrade-safety'||businessTime(new Date(entry.createdAt)).date!==today)continue;
@@ -141,7 +229,7 @@ export class BackupService {
   await this.backup('startup');
  }
  resetCounter(){this.lastAutoCounter=Math.floor(Number(this.setting('recorded_total'))/100)*100;}
- recorded(now=new Date()){const total=Number(this.setting('recorded_total'));const hour=businessTime(now).hour;if(total>this.lastAutoCounter&&total%100===0&&hour>=5&&hour<=19){this.lastAutoCounter=total;void this.backup('auto-100').catch(()=>{});}}
+ recorded(){const total=Number(this.setting('recorded_total'));if(total>this.lastAutoCounter&&total%100===0){this.lastAutoCounter=total;void this.backup('auto-100').catch(()=>{});}}
  async idle(){await this.tail;}
  async restore(filename:string,replace:(ledger:Ledger)=>void){
   if(typeof filename!=='string'||path.basename(filename)!==filename||!this.list().some(e=>e.filename===filename))throw Error('请从本机历史备份列表中选择一个备份。');

@@ -55,9 +55,7 @@
 }
 .counter-group p {margin:0 0 8px;color:var(--muted);font-size:14px}
 .counter-grid {display:grid;grid-template-columns:repeat(var(--counter-columns),minmax(0,1fr));gap:8px}
-.counter-quantities {--counter-columns:4}
-.counter-modes {--counter-columns:2}
-.counter-commands {--counter-columns:3}
+.counter-controls .counter-grid {--counter-columns:2}
 .counter-card {
  grid-column:span var(--counter-span);
  min-width:0;
@@ -110,7 +108,7 @@
  .counter-group p {font-size:9pt;color:#333;margin-bottom:2mm}
  .counter-grid {gap:2.5mm}
  .counter-card {
-  padding:1.5mm 2mm;
+  padding:1.5mm .5mm;
   gap:.7mm;
   border:.2mm solid #b2a59b;
   border-radius:0;
@@ -118,6 +116,14 @@
  }
  .counter-card-name {font-size:14pt;line-height:1.15}
  .counter-barcode {height:12mm}
+ /* The barcode includes ten blank modules on each side. Keep those
+    uninterrupted in the compact layout instead of adding vertical rules. */
+ .counter-sheet:not(.counter-large) .counter-products .counter-grid {column-gap:0;margin-inline:-3mm}
+ .counter-sheet:not(.counter-large) .counter-pair {column-gap:0;margin-inline:-3mm}
+ .counter-sheet:not(.counter-large) .counter-pair .counter-grid {margin-inline:0}
+ .counter-sheet:not(.counter-large) .counter-products .counter-card {padding-inline:0;border-inline:0}
+ /* Only the SVG's quiet zones can occupy the 3 mm negative grid margin. */
+ .counter-sheet:not(.counter-large) .counter-products :is(.counter-card-name,.counter-card-code) {padding-inline:3.5mm}
  .counter-card-code {font-size:8pt;line-height:1.15;color:#333}
  .counter-large .counter-card-name {font-size:16pt}
  .counter-controls .counter-group + .counter-group {margin-top:5mm}

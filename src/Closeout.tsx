@@ -7,7 +7,7 @@ export function Closeout({date,result,changed,busy,error,onClose,onRefresh}:{dat
  <p className="closeout-date">{date} <span>台北营业日</span></p>
  {busy?<p className="closeout-loading" role="status">正在汇总并安全备份，请稍候…</p>:error?<p className="error" role="alert">{error}</p>:result&&summary?<>
  {changed&&result.backup&&<p className="notice" role="status">日结后有变动。更新汇总并备份后，即可查看最新结果。</p>}
- <p className="note">{result.includedInPreparation?'当天扫码销量已纳入备货计算。':'当天已标记为休息日，备货计算会跳过当天销量。'}</p>
+ <p className="note">{result.includedInPreparation?'当天扫码销量已纳入备货计算。':'当天销量未勾选纳入备货，或当天为休息日。'}</p>
  <div className="closeout-revenue"><h3>当日净营业额</h3><strong>{money(summary.revenue)}</strong></div>
  <div className="closeout-main"><div><span>净售出</span><strong>{summary.units.toLocaleString()} 件</strong></div><div><span>有效扫码记录</span><strong>{summary.validTransactions.toLocaleString()} 笔</strong></div></div>
  <div className="closeout-times"><p>第一笔销售 <b>{result.firstSale?time.format(new Date(result.firstSale)):'当天暂无销售'}</b></p><p>最后一笔销售 <b>{result.lastSale?time.format(new Date(result.lastSale)):'当天暂无销售'}</b></p></div>

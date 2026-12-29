@@ -1,7 +1,34 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import {contained,durableJSON} from './paths';
+import {createHash} from 'node:crypto';
+import {contained,durableJSON,syncDirectory} from './paths';
 export interface MirrorConfig {folder:string;device:string;inode:string}
+
+async function digest(file:string){
+ const hash=createHash('sha256');
+ for await(const chunk of fs.createReadStream(file))hash.update(chunk);
+ return hash.digest('hex');
+}
+
+/** Publish only a flushed, byte-checked copy on the same configured volume. */
+export async function writeMirror(config:MirrorConfig,source:string){
+ const folder=accessibleMirror(config);
+ const final=path.join(folder,path.basename(source)),partial=final+'.partial';
+ await fs.promises.copyFile(source,partial,fs.constants.COPYFILE_EXCL);
+ try{
+  accessibleMirror(config);
+  const output=await fs.promises.open(partial,'r+');
+  try{await output.sync();}finally{await output.close();}
+  const [a,b]=await Promise.all([digest(source),digest(partial)]);
+  if(a!==b)throw Error('U 盘副本与本机备份不一致，请检查 U 盘并重新备份。');
+  accessibleMirror(config);
+  await fs.promises.rename(partial,final);
+  syncDirectory(folder);
+ }catch(error){
+  try{accessibleMirror(config);await fs.promises.unlink(partial);}catch{/* Device may have been removed. */}
+  throw error;
+ }
+}
 export function configuredMirror(runtimeRoot:string):MirrorConfig|null{
  const file=path.join(runtimeRoot,'mirror-config.json');if(!fs.existsSync(file))return null;
  const value=JSON.parse(fs.readFileSync(file,'utf8')) as MirrorConfig|null;

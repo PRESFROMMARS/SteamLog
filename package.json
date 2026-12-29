@@ -1,6 +1,6 @@
 {
   "name": "steamlog",
-  "version": "0.1.3",
+  "version": "0.1.16",
   "private": true,
   "main": "dist-electron/main.js",
   "scripts": {
@@ -13,6 +13,7 @@
     "build:renderer": "node scripts/local.cjs build",
     "pack:win-dir": "node scripts/local.cjs pack:win-dir",
     "test:runtime": "node scripts/local.cjs test:runtime",
+    "test:inventory-ui": "node scripts/local.cjs test:inventory-ui",
     "preview:preparation": "node scripts/local.cjs preview:preparation",
     "test:preparation-ui": "node scripts/local.cjs test:preparation-ui",
     "setup:electron": "node scripts/local.cjs setup:electron"

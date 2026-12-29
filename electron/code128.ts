@@ -1,5 +1,5 @@
 /** Code 128 run widths, values 0–106. Final stop symbol has seven runs.
- * Encoding: ISO/IEC 15417, start B (104), weighted mod-103 check, stop (106).
+ * Encoding: ISO/IEC 15417, start B (104), optional code C, weighted mod-103 check, stop (106).
  * ASCII controls use one-character SHIFT to set A; printable ASCII stays in B.
  * No runtime dependencies, fonts, images, HTML interpolation, or network calls.
  */
@@ -18,7 +18,15 @@ export interface Barcode {symbols:number[];width:number;quietZone:number;bars:{x
 export function code128(text:string):Barcode {
  if(!text.length||text.length>128)throw Error('条码须包含 1～128 个英文字母、数字或半角符号。');
  const data:number[]=[];
- for(const char of text){const n=char.charCodeAt(0);if(n>127)throw Error('条码只支持英文字母、数字或半角符号，不支持中文。');if(n<32)data.push(98,n+64);else data.push(n-32);}
+ // Pack a long numeric suffix in pairs. Keep an odd leading digit in B.
+ // This preserves bar width and both quiet zones on long mixed SKUs.
+ const digits=text.match(/\d{6,}$/)?.[0].length??0;
+ const split=text.length-2*Math.floor(digits/2);
+ for(const char of text.slice(0,split)){const n=char.charCodeAt(0);if(n>127)throw Error('条码只支持英文字母、数字或半角符号，不支持中文。');if(n<32)data.push(98,n+64);else data.push(n-32);}
+ if(digits){
+  data.push(99);
+  for(let i=split;i<text.length;i+=2)data.push(Number(text.slice(i,i+2)));
+ }
  const check=(104+data.reduce((sum,value,i)=>sum+value*(i+1),0))%103;
  const symbols=[104,...data,check,106];
  const quietZone=10;let x=quietZone;const bars:{x:number;width:number}[]=[];

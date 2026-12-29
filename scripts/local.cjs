@@ -15,8 +15,9 @@ case 'rebuild':
  break;
 case 'build':build();break;
 case 'pack:win-dir':build();await require('./pack-win.cjs')();break;
-case 'test':run(tsc,['-p','tsconfig.electron.json']);run('scripts/test-charts.cjs');process.env.ELECTRON_RUN_AS_NODE='1';run('node_modules/electron/cli.js',['dist-electron/test.js']);run('node_modules/electron/cli.js',['dist-electron/phase2-test.js']);run('node_modules/electron/cli.js',['dist-electron/phase3-test.js']);run('node_modules/electron/cli.js',['dist-electron/phase4-test.js']);run('node_modules/electron/cli.js',['dist-electron/closeout-test.js']);run('node_modules/electron/cli.js',['dist-electron/preparation-test.js']);run('node_modules/electron/cli.js',['dist-electron/preparation-records-test.js']);break;
+case 'test':run(tsc,['-p','tsconfig.electron.json']);run('scripts/test-charts.cjs');process.env.ELECTRON_RUN_AS_NODE='1';run('node_modules/electron/cli.js',['dist-electron/test.js']);run('node_modules/electron/cli.js',['dist-electron/phase2-test.js']);run('node_modules/electron/cli.js',['dist-electron/phase3-test.js']);run('node_modules/electron/cli.js',['dist-electron/phase4-test.js']);run('node_modules/electron/cli.js',['dist-electron/closeout-test.js']);run('node_modules/electron/cli.js',['dist-electron/preparation-test.js']);run('node_modules/electron/cli.js',['dist-electron/preparation-records-test.js']);run('node_modules/electron/cli.js',['dist-electron/filling-inventory-test.js']);break;
 case 'test:runtime':build();run('node_modules/electron/cli.js',['dist-electron/runtime-test.js']);break;
+case 'test:inventory-ui':build();run('node_modules/electron/cli.js',['dist-electron/filling-inventory-ui-test.js']);break;
 case 'test:preparation-ui':build();run('node_modules/electron/cli.js',['dist-electron/preparation-ui-test.js']);break;
 case 'preview:preparation':build();run('node_modules/electron/cli.js',['dist-electron/preparation-preview-test.js']);break;
 case 'start':run('node_modules/electron/cli.js',['.']);break;

@@ -78,6 +78,8 @@ try {
  } finally {lateEngine.close();lateLedger.close();}
  // Standards vectors: Start-B, values for B001, weighted mod-103 checksum 80, Stop.
  assert.deepEqual(code128('B001').symbols,[104,34,16,16,17,80,106]);
+ assert.deepEqual(code128('X1002300').symbols.slice(0,-2),[104,56,17,99,0,23,0]);
+ assert.deepEqual(code128('000123').symbols.slice(0,-2),[104,99,0,1,23]);
  assert.deepEqual(code128('MUL-05').symbols,[104,45,53,44,13,16,21,27,106]);
  assert.equal(code128('B001').width,99);assert.equal(CODE128_PATTERNS[104],'211214');assert.equal(CODE128_PATTERNS[106],'2331112');
  assert.equal(CODE128_PATTERNS.length,107);CODE128_PATTERNS.forEach((p,i)=>{assert.equal([...p].reduce((a,b)=>a+Number(b),0),i===106?13:11);});

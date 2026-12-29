@@ -2,7 +2,8 @@ import Database from 'better-sqlite3';
 import {randomUUID} from 'node:crypto';
 import {validateProduct} from './products';
 import {CURRENCY,OPENING_CATALOG} from './catalog';
-import {preparationSchema} from './preparation-records';
+import {migratePreparationStockoutReplenishment,preparationSchema} from './preparation-records';
+import {fillingInventorySchema,isKnownFillingBarcode,linkFillingFirstSale,replaceVoidedFillingFirstSale} from './filling-inventory';
 import {SCANNERS,type Dashboard,type HourActivity,type LedgerFilter,type ProductActivity,type ProductInput,type TodaySummary,type Mode,type Product,type ScannerId,type Transaction,type RefundableSale,type RefundSearch,type TodayTransactionFilter,type TodayTransactionPage} from './types';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,7 +12,7 @@ import {businessTime,BUSINESS_TIMEZONE} from './time';
 import {closeoutCheckpointStatus} from './closeout-checkpoint';
 import {addDays,validDate} from './ranges';
 export {businessTime} from './time';
-export const LEDGER_SCHEMA_VERSION=7;
+export const LEDGER_SCHEMA_VERSION=12;
 
 export class LedgerVersionError extends Error {
  constructor(){super('账本由更新版本的程序创建，请先升级程序再打开。');}
@@ -103,6 +104,8 @@ export class Ledger {
     this.db.exec('ALTER TABLE transactions ADD COLUMN refund_of INTEGER REFERENCES transactions(id) CHECK(refund_of IS NULL OR tx_type=\'REFUND\')');
    }
    this.db.exec('CREATE INDEX IF NOT EXISTS idx_tx_refund_of ON transactions(refund_of) WHERE refund_of IS NOT NULL; DROP TRIGGER immutable_tx;'+immutableGuard(LEDGER_SCHEMA_VERSION));
+   fillingInventorySchema(this.db);
+   migratePreparationStockoutReplenishment(this.db);
    this.db.pragma(`user_version = ${LEDGER_SCHEMA_VERSION}`);
   })();
  }
@@ -110,10 +113,14 @@ export class Ledger {
  product(sku:string){return this.db.prepare('SELECT * FROM products WHERE sku=? AND is_active=1').get(sku) as Product|undefined;}
  record(p:Product,scanner:ScannerId,quantity:number,mode:Mode,now:Date,halfPrice=false){
   const unitPrice=halfPrice?Math.ceil(p.price_cents/2):p.price_cents;
-  const result=this.db.transaction(()=>this.insertTransaction(
-   {product_id:p.id,sku_snapshot:p.sku,name_snapshot:p.name,category_snapshot:p.category,unit_price_cents_snapshot:unitPrice,half_price:halfPrice?1:0},
-   scanner,quantity,mode,now,null
-  ))();
+  const result=this.db.transaction(()=>{
+   const sale=this.insertTransaction(
+    {product_id:p.id,sku_snapshot:p.sku,name_snapshot:p.name,category_snapshot:p.category,unit_price_cents_snapshot:unitPrice,half_price:halfPrice?1:0},
+    scanner,quantity,mode,now,null
+   );
+   if(mode==='SALE')linkFillingFirstSale(this.db,sale);
+   return sale;
+  })();
   this.onRecorded?.(now);
   return result;
  }
@@ -123,16 +130,32 @@ export class Ledger {
   const subtotal=mode==='SALE'?value:mode==='REFUND'?-value:0;
   const inserted=this.db.prepare(`INSERT INTO transactions(tx_uid,scanner_id,product_id,sku_snapshot,name_snapshot,category_snapshot,unit_price_cents_snapshot,quantity,tx_type,half_price,subtotal_cents,item_value_cents,created_at,business_date,hour_bucket,refund_of) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
    .run(randomUUID(),scanner,item.product_id,item.sku_snapshot,item.name_snapshot,item.category_snapshot,item.unit_price_cents_snapshot,quantity,mode,item.half_price,subtotal,value,now.toISOString(),date,hour,refundOf);
-  if(hour>=5&&hour<=19)this.db.prepare("INSERT INTO settings(key,value) VALUES('recorded_total','1') ON CONFLICT(key) DO UPDATE SET value=cast(cast(value as integer)+1 as text)").run();
+  this.db.prepare("INSERT INTO settings(key,value) VALUES('recorded_total','1') ON CONFLICT(key) DO UPDATE SET value=cast(cast(value as integer)+1 as text)").run();
   return this.get(Number(inserted.lastInsertRowid));
  }
  private refundedQuantity(saleId:number){
   return Number(this.db.prepare('SELECT coalesce(sum(quantity),0) FROM transactions WHERE refund_of=? AND is_voided=0').pluck().get(saleId));
  }
+ private assertLegacyRefundReviewed(sale:Transaction){
+  const legacy=this.db.prepare(`SELECT 1 FROM transactions
+   WHERE product_id=? AND tx_type='REFUND' AND is_voided=0 AND refund_of IS NULL AND id>? LIMIT 1
+  `).get(sale.product_id,sale.id);
+  if(legacy)throw Error('这笔销售之后有同商品的旧退款记录，无法确认已退款件数。请先核对旧账。');
+ }
+ private refundProductId(sku:string){
+  // Renaming or disabling a product must not hide sales under its old barcode.
+  return this.db.prepare(`SELECT id FROM products WHERE sku=?
+   UNION ALL SELECT cast(value AS INTEGER) FROM settings WHERE key=?
+   UNION ALL SELECT product_id FROM transactions WHERE sku_snapshot=? LIMIT 1`)
+   .pluck().get(sku,`retired_sku:${sku}`,sku) as number|undefined;
+ }
  findRefundSales(search:RefundSearch){
   if(!search||!validDate(search.date)||typeof search.query!=='string'||search.query.length>128||typeof search.halfOnly!=='boolean'||
    !Number.isSafeInteger(search.page)||search.page<0||search.page>1_000_000)throw Error('请选择有效的退款查询条件。');
   const query=search.query.trim().toUpperCase();
+  const exact=query!==''&&search.manual!==true;
+  const criteria=exact?'sale.product_id=?':"(?='' OR instr(sale.sku_snapshot,?)>0 OR instr(upper(sale.name_snapshot),?)>0)";
+  const values=exact?[this.refundProductId(query)??null]:[query,query,query];
   const size=30;
   const rows=this.db.prepare(`
    SELECT sale.*, sale.quantity-coalesce((SELECT sum(r.quantity) FROM transactions r WHERE r.refund_of=sale.id AND r.is_voided=0),0) AS refundable,
@@ -140,21 +163,19 @@ export class Ledger {
      AND r.is_voided=0 AND r.refund_of IS NULL AND r.id>sale.id) AS review_required
    FROM transactions sale
    WHERE sale.business_date=? AND sale.tx_type='SALE' AND sale.is_voided=0 AND (?=0 OR sale.half_price=1)
-   AND (?='' OR instr(sale.sku_snapshot,?)>0 OR instr(upper(sale.name_snapshot),?)>0)
+   AND ${criteria}
    ORDER BY sale.id DESC LIMIT ? OFFSET ?
-  `).all(search.date,search.halfOnly?1:0,query,query,query,size+1,search.page*size) as RefundableSale[];
+  `).all(search.date,search.halfOnly?1:0,...values,size+1,search.page*size) as RefundableSale[];
   return {rows:rows.slice(0,size),more:rows.length>size};
  }
- refundSale(id:number,txUid:string,quantity:number,scanner:ScannerId,now:Date){
+ refundSale(id:number,txUid:string,quantity:number,scanner:ScannerId,now:Date,scannedSku=''){
   if(!Number.isSafeInteger(id)||id<1||typeof txUid!=='string'||!txUid||!Number.isSafeInteger(quantity)||quantity<1||!SCANNERS.includes(scanner))
    throw Error('请选择原销售流水和有效的退款件数。');
   const result=this.db.transaction(()=>{
    const sale=this.get(id);
    if(!sale||sale.tx_uid!==txUid||sale.tx_type!=='SALE'||sale.is_voided)throw Error('原销售流水已变更或撤销，请重新选择。');
-   const legacy=this.db.prepare(`SELECT 1 FROM transactions
-    WHERE product_id=? AND tx_type='REFUND' AND is_voided=0 AND refund_of IS NULL AND id>? LIMIT 1
-   `).get(sale.product_id,id);
-   if(legacy)throw Error('这笔销售之后有同商品的旧退款记录，无法确认已退款件数。请先核对旧账。');
+   if(scannedSku&&sale.product_id!==this.refundProductId(scannedSku))throw Error('原销售商品与扫码条码不符，请重新选择。');
+   this.assertLegacyRefundReviewed(sale);
    if(quantity>sale.quantity-this.refundedQuantity(id))throw Error('退款件数超过原流水剩余可退件数，请重新选择。');
    return this.insertTransaction(sale,scanner,quantity,'REFUND',now,sale.id);
   }).immediate();
@@ -191,8 +212,12 @@ export class Ledger {
   return this.db.transaction(()=>{
    const row=this.get(id);
    if(!row||row.is_voided||(txUid!==undefined&&row.tx_uid!==txUid))return undefined;
-   if(row.tx_type==='SALE'&&this.refundedQuantity(id)>0)throw Error('这笔销售已有退款，请先撤销对应的退款流水。');
+   if(row.tx_type==='SALE'){
+    if(this.refundedQuantity(id)>0)throw Error('这笔销售已有退款，请先撤销对应的退款流水。');
+    this.assertLegacyRefundReviewed(row);
+   }
    this.db.prepare('UPDATE transactions SET is_voided=1,voided_at=? WHERE id=?').run(now.toISOString(),id);
+   if(row.tx_type==='SALE')replaceVoidedFillingFirstSale(this.db,id);
    return this.get(id);
   })();
  }
@@ -201,6 +226,7 @@ export class Ledger {
   return this.db.transaction(()=>{
    const duplicate=this.db.prepare('SELECT id FROM products WHERE sku=? AND id!=?').get(p.sku,p.id??-1);
    if(duplicate)throw Error('这个商品条码已被使用，停用商品的条码也不能重复。');
+   if(isKnownFillingBarcode(this.db,p.sku))throw Error('这个条码已登记为馅料条码，请换一个商品条码。');
    const now=new Date().toISOString();let id=p.id;
    const previous=id===undefined?undefined:this.db.prepare('SELECT sku FROM products WHERE id=?').pluck().get(id) as string|undefined;
    if(id!==undefined&&!previous)throw Error('找不到这个商品，请刷新后重试。');
@@ -221,7 +247,9 @@ export class Ledger {
  deleteProduct(id:number){this.productId(id);return this.db.transaction(()=>{
   const sku=this.db.prepare('SELECT sku FROM products WHERE id=?').pluck().get(id) as string|undefined;
   if(!sku)throw Error('找不到这个商品，请刷新后重试。');
-  const historical=this.db.prepare('SELECT id FROM transactions WHERE product_id=? LIMIT 1').get(id)??this.db.prepare('SELECT product_id FROM preparation_items WHERE product_id=? LIMIT 1').get(id);
+  const historical=this.db.prepare('SELECT 1 FROM transactions WHERE product_id=? LIMIT 1').get(id)
+   ??this.db.prepare('SELECT 1 FROM preparation_items WHERE product_id=? LIMIT 1').get(id)
+   ??this.db.prepare('SELECT 1 FROM filling_products WHERE product_id=? LIMIT 1').get(id);
   if(historical){this.setProductActive(id,false);return {archived:true};}
   this.retireSKU(sku,id);
   this.db.prepare('DELETE FROM products WHERE id=?').run(id);return {archived:false};
@@ -238,7 +266,7 @@ export class Ledger {
   const clock=/^(?:[01]\d|2[0-3]):[0-5]\d$/;
   if(!filter||(filter.scanner!=='ALL'&&!SCANNERS.includes(filter.scanner))||typeof filter.product!=='string'||filter.product.length>128||!Number.isSafeInteger(filter.page*pageSize)||!Number.isSafeInteger(filter.page)||filter.page<0)throw Error('流水筛选条件无效，请重新选择。');
   const {scanner,from,to,page,day='today',upperId}=filter;
-  if(!['today','yesterday'].includes(day)||(upperId!==undefined&&(!Number.isSafeInteger(upperId)||upperId<1)))throw Error('流水筛选条件无效，请重新选择。');
+  if(!['today','yesterday'].includes(day)||(upperId!==undefined&&(!Number.isSafeInteger(upperId)||upperId<0)))throw Error('流水筛选条件无效，请重新选择。');
   if(typeof from!=='string'||typeof to!=='string'||(from&&!clock.test(from))||(to&&!clock.test(to))||(from&&to&&from>to))throw Error('请选择有效时间，结束时间不能早于开始时间。');
   const today=businessTime(now).date;
   const date=day==='today'?today:addDays(today,-1),product=filter.product.trim();
@@ -257,7 +285,8 @@ export class Ledger {
  }
  dashboard(now:Date):Dashboard {
   const {date,hour}=businessTime(now);
-  const preparationCompleted=!!this.db.prepare("SELECT 1 FROM preparation_days WHERE business_date=? AND completed=1 AND status<>'closed'").get(date);
+  const completedPreparation=this.db.prepare("SELECT 1 FROM preparation_days WHERE business_date=? AND completed=1 AND status<>'closed'");
+  const preparationCompleted=!!completedPreparation.get(date);
   const flat=this.db.prepare(`SELECT
    coalesce(sum(CASE WHEN is_voided=0 THEN subtotal_cents ELSE 0 END),0) revenue,
    coalesce(sum(CASE WHEN is_voided=0 AND tx_type='SALE' THEN item_value_cents ELSE 0 END),0) gross,
@@ -288,12 +317,12 @@ export class Ledger {
    coalesce(sum(subtotal_cents),0) revenue FROM transactions WHERE business_date=? AND is_voided=0 GROUP BY hour_bucket`).all(date) as HourActivity[];
   const hours=Array.from({length:24},(_,h)=>buckets.find(b=>b.hour===h)??{hour:h,quantity:0,revenue:0});
   const peak=hours.filter(h=>h.quantity>0).sort((a,b)=>b.quantity-a.quantity||b.revenue-a.revenue||a.hour-b.hour)[0]??null;
-  const {completed,backupPending,changed}=closeoutCheckpointStatus(this.db,{date,validTransactions:summary.validTransactions,voids:summary.voids});
+  const {completed,backupPending,changed,preparationChanged}=closeoutCheckpointStatus(this.db,{date,validTransactions:summary.validTransactions,voids:summary.voids});
   const yesterday=addDays(date,-1);
   const previous=this.db.prepare('SELECT count(*) total,coalesce(sum(is_voided),0) voids FROM transactions WHERE business_date=?').get(yesterday) as {total:number;voids:number};
   const previousCloseout=closeoutCheckpointStatus(this.db,{date:yesterday,validTransactions:previous.total-previous.voids,voids:previous.voids});
-  const yesterdayUnfinished=previousCloseout.backupPending||previousCloseout.changed||(previous.total>0&&!previousCloseout.started);
-  return {businessDate:date,currentHour:hour,closedOut:completed||(preparationCompleted&&!backupPending),closeoutBackupPending:backupPending,closeoutChanged:changed,yesterdayUnfinished,summary,ranking,hours,peak,bestSeller:ranking.find(p=>p.quantity>0)??null};
+  const yesterdayUnfinished=previousCloseout.backupPending||previousCloseout.changed||previousCloseout.preparationChanged||(!previousCloseout.started&&(previous.total>0||!!completedPreparation.get(yesterday)));
+  return {businessDate:date,currentHour:hour,preparationCompleted,preparationChanged,closedOut:completed,closeoutBackupPending:backupPending,closeoutChanged:changed,yesterdayUnfinished,summary,ranking,hours,peak,bestSeller:ranking.find(p=>p.quantity>0)??null};
  }
  today(now:Date){const dashboard=this.dashboard(now);return {recent:this.recent(now),summary:dashboard.summary,dashboard};}
  close(){this.db.close();}

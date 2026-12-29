@@ -27,7 +27,13 @@ export function seedHistory(ledger:Ledger,now=new Date()){
 export function clearTransactions(ledger:Ledger){
  ledger.db.transaction(()=>{
   // Only this confirmed, safety-backed maintenance path may remove ledger rows.
-  ledger.db.exec('DROP TRIGGER no_tx_delete; DELETE FROM transactions; DELETE FROM preparation_items; DELETE FROM preparation_days;');
+  ledger.db.exec(`
+   UPDATE filling_lots SET sale_eligible=0 WHERE sale_eligible=1 AND (first_sale_id IS NOT NULL OR sealed_bags=0);
+   DROP TRIGGER no_tx_delete;
+   DELETE FROM transactions;
+   DELETE FROM preparation_items;
+   DELETE FROM preparation_days;
+  `);
   ledger.db.exec("CREATE TRIGGER no_tx_delete BEFORE DELETE ON transactions BEGIN SELECT RAISE(ABORT,'Ledger rows cannot be deleted'); END;");
   ledger.db.prepare("DELETE FROM settings WHERE key IN ('demo_seeded','recorded_total') OR key GLOB 'closeout:*'").run();
  })();

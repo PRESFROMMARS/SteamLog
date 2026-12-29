@@ -11,12 +11,7 @@ const quantities=[['MUL-02','×2'],['MUL-03','×3'],['MUL-05','×5'],['MUL-10','
 const modes=[[HALF_PRICE_BARCODE,'半价'],['MOD-REFUND','退款'],['MOD-GIFT','赠送'],['MOD-WASTE','报损']];
 const actions=[['ACT-UNDO','撤销本枪上一笔'],['ACT-RESET','重置数量和模式']];
 const paperWidths={Letter:215.9,A4:210};
-const margin=8,gap=2.5,cardPadding=2,cardBorder=.2;
-
-function barcodeSpan(width:number,columns:number,paperWidth:number){
- const cellWidth=(paperWidth-2*margin-(columns-1)*gap)/columns;
- return Math.ceil((width+2*(cardPadding+cardBorder)+gap)/(cellWidth+gap));
-}
+const margin=8,gap=2.5,cardPadding=.5,cardBorder=.2;
 
 type Card={value:string;name:string;code:ReturnType<typeof code128>;moduleWidth:number;span:number};
 type Category={name:string;cards:Card[]};
@@ -24,7 +19,16 @@ type CategoryRow=Category[];
 
 function makeCard(value:string,name:string,moduleWidth:number,columns:number,paperWidth:number):Card {
  const code=code128(value);
- return {value,name,code,moduleWidth,span:barcodeSpan(code.width*moduleWidth,columns,paperWidth)};
+ // Compact rows use the SVG quiet zones as gutters. Other rows have
+ // a gap between cells plus a border and padding on the card itself.
+ const compact=columns===4;
+ const pitch=(paperWidth-2*margin+(compact?6:gap))/columns;
+ const inset=compact?0:gap+2*(cardPadding+cardBorder);
+ const span=Math.min(columns,Math.ceil((code.width*moduleWidth+inset)/pitch));
+ // Use the original layout to choose the span, then fill spare room on
+ // wide cards. Six 203 dpi dots per narrow bar resist resampling blur.
+ if(span>1)moduleWidth=Math.min(.75,(span*pitch-inset-.5)/code.width);
+ return {value,name,code,moduleWidth,span};
 }
 
 function productPages(products:Product[],columns:number,paperWidth:number){
@@ -33,7 +37,7 @@ function productPages(products:Product[],columns:number,paperWidth:number){
   if(!product.is_active)continue;
   let group=byCategory.get(product.category);
   if(!group){group={name:product.category,cards:[]};byCategory.set(product.category,group);}
-  group.cards.push(makeCard(product.sku,productName(product.name),.36,columns,paperWidth));
+  group.cards.push(makeCard(product.sku,productName(product.name),columns===3 ? .5 : .503,columns,paperWidth));
  }
  const groups=[...byCategory.values()];
  const slotCount=(group:Category)=>group.cards.reduce((sum,card)=>sum+card.span,0);
@@ -69,7 +73,7 @@ function CounterCard({value,name,code,moduleWidth,span}:Card){
 }
 
 export function CounterSheet({products,run,printing,onPrinting}:{products:Product[];run:RunAction;printing:boolean;onPrinting:(printing:boolean)=>void}){
- const [columns,setColumns]=useState(4);
+ const [columns,setColumns]=useState(3);
  const [paper,setPaper]=useState<CounterPaper>('Letter');
  const [exported,setExported]=useState('');
  const paperWidth=paperWidths[paper];
@@ -83,7 +87,9 @@ export function CounterSheet({products,run,printing,onPrinting}:{products:Produc
    else await window.steam.printSheet(paper);
   }).finally(()=>onPrinting(false));
  };
- const controlCards=(entries:string[][],count:number)=>entries.map(([value,name])=><CounterCard key={value} {...makeCard(value,name,.34,count,paperWidth)}/>);
+ // The longest control is 165 modules including quiet zones. At 0.57 mm
+ // it fits in the 94.35 mm available inside a two-column A4 card.
+ const controlCards=(entries:string[][])=>entries.map(([value,name])=><CounterCard key={value} {...makeCard(value,name,.57,2,paperWidth)}/>);
 
  return <>
   <div className="sheet-tools no-print">
@@ -96,7 +102,7 @@ export function CounterSheet({products,run,printing,onPrinting}:{products:Produc
    <button type="button" className="primary" disabled={printing} onClick={()=>print(false)}>打印条码板</button>
    <button type="button" disabled={printing} onClick={()=>print(true)}>保存 PDF</button>
   </div>
-  <p className="note no-print">打印时选择实际大小（100%）。建议先用店里的扫码枪试扫，再塑封。</p>
+  <p className="note no-print">按实际大小（100%）打印，关闭“适合页面”。低分辨率打印机建议选 3 列，先试扫再塑封。</p>
   {exported&&<p className="notice no-print" role="status">PDF 已保存。<button className="text-button" onClick={()=>void run(()=>window.steam.showInFolder(exported))}>打开文件夹</button></p>}
   <style>{`@page { size: ${paper} portrait; margin: ${margin}mm; }`}</style>
   <div className={'counter-sheet'+(columns===3?' counter-large':'')} style={{'--counter-columns':columns} as CSSProperties}>
@@ -121,17 +127,17 @@ export function CounterSheet({products,run,printing,onPrinting}:{products:Produc
     <section className="counter-group">
      <h3>数量</h3>
      <p>先扫数量，再在 5 秒内扫商品。</p>
-     <div className="counter-grid counter-quantities">{controlCards(quantities,4)}</div>
+     <div className="counter-grid counter-quantities">{controlCards(quantities)}</div>
     </section>
     <section className="counter-group">
      <h3>半价、退款、赠送与报损</h3>
      <p>先扫所需模式，再在 5 秒内扫商品。半价可搭配数量码。退款先扫退款码和商品，再从原销售流水确认金额。</p>
-     <div className="counter-grid counter-modes">{controlCards(modes,2)}</div>
+     <div className="counter-grid counter-modes">{controlCards(modes)}</div>
     </section>
     <section className="counter-group">
      <h3>撤销与重置</h3>
      <p>直接扫操作码。撤销仅处理本枪最近 60 秒内的流水。</p>
-     <div className="counter-grid counter-commands">{controlCards(actions,3)}</div>
+     <div className="counter-grid counter-commands">{controlCards(actions)}</div>
     </section>
    </div>
   </div>

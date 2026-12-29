@@ -4,10 +4,16 @@
 
 ## 以后重新下载
 
-1. 打开你的私有仓库，登录 GitHub。
-2. 点击 **Code → Download ZIP**，解压；也可使用 `git clone` 克隆仓库。
-3. 保持解压后的目录结构完整，在该目录打开 Codex 或终端。
-4. 根据下面步骤准备 Node 和依赖，然后即可修改和运行。
+打开 [SteamLog 公开仓库](https://github.com/PRESFROMMARS/SteamLog)，选择 `main` 分支，点击 **Code → Download ZIP** 并完整解压。也可以直接[下载 main 分支源码 ZIP](https://github.com/PRESFROMMARS/SteamLog/archive/refs/heads/main.zip)。下载公开源码无需登录 GitHub。
+
+如果已经安装 Git，可以用以下命令下载并进入项目目录。
+
+```sh
+git clone https://github.com/PRESFROMMARS/SteamLog.git
+cd SteamLog
+```
+
+在包含 `package.json`、`package-lock.json`、`electron/`、`resources/`、`scripts/` 和 `src/` 的项目根目录操作。可在 `package.json` 中核对版本号。首次运行前需联网下载 Node、项目依赖和 Electron。
 
 ## Mac 上恢复开发
 
@@ -35,7 +41,7 @@ chmod +x scripts/npm-local.sh
 .\scripts\build-windows.ps1
 ```
 
-生成的完整便携文件夹在 `release/SteamLog-win32-x64/`。发给使用者时压缩整个文件夹；运行前完整解压，再双击 `SteamLog.exe`。详见 [DEPLOYMENT_WINDOWS.md](DEPLOYMENT_WINDOWS.md)。
+构建脚本会在 `release/` 下生成便携文件夹、ZIP 和校验文件。0.1.16 版生成的便携包为 `SteamLog-0.1.16-win-x64.zip`。将它与同名的 `.sha256` 校验文件一起复制到目标电脑，校验后完整解压，再双击 `SteamLog.exe`。详见 [DEPLOYMENT_WINDOWS.md](DEPLOYMENT_WINDOWS.md)。
 
 ## 营业数据必须单独保留
 
@@ -44,10 +50,10 @@ chmod +x scripts/npm-local.sh
 - GitHub 仓库排除了这些目录及数据库、备份、导出和日志。
 - 删除或移动本地项目之前，先正常退出程序，完整备份上述实际使用的数据目录到其他安全位置，并验证备份可读取和恢复。不要在程序运行时单独复制正在写入的数据库。
 - 重新下载源码不会自动恢复真实流水。恢复开发版时，将保存的 `.dev-data/` 放回项目根目录；便携版则保留原 `data/` 并替换程序文件。也可按程序内备份恢复流程恢复经过校验的快照。
-- 保留当前新版程序或备份；v5 数据库不能用较旧版本直接打开。
+- SteamLog 0.1.16 使用 v12 数据库。请保留当前程序和升级前的备份。需要回退时，按 [Windows 部署说明](DEPLOYMENT_WINDOWS.md#recovery-and-shop-acceptance) 操作。
 
 ## 修改后保存回 GitHub
 
 每次修改后，先检查要提交的文件，运行密钥检查和相关测试，再提交并推送。GitHub 网页也能上传修改过的源码。上传源码前不要选中整个含数据和缓存的项目文件夹。
 
-本项目没有附带开放源代码许可证；保存到私有仓库不等于授权他人销售或使用。
+本项目没有附带开放源代码许可证。公开保存源码不等于授权他人销售或使用。

@@ -6,6 +6,37 @@ import {ScannerEngine} from './engine';
 import {HALF_PRICE_BARCODE,type EngineEvent} from './types';
 const root=path.resolve('.cache/tests');fs.mkdirSync(root,{recursive:true});const file=path.join(root,`ledger-${process.pid}.sqlite3`);const ledger=new Ledger(file);let now=Date.parse('2026-10-18T15:00:00.000Z');const events:EngineEvent[]=[];const engine=new ScannerEngine(ledger,e=>events.push(e),()=>now);
 async function test(){
+ const guarded=new Ledger(':memory:');
+ const twin=new ScannerEngine(guarded,()=>{},()=>now);
+ try{
+  const old=twin.scan('SCANNER_1','B001')!;
+  const fields={name:old.name_snapshot,category:'包子',price:'8',sort_order:78,is_active:1};
+  guarded.saveProduct({...fields,sku:'B001A'});
+  const similar=twin.scan('SCANNER_2','B001A')!;
+  guarded.saveProduct({...fields,sku:'B-NEW',id:old.product_id});
+  twin.scan('SCANNER_1','MOD-REFUND');twin.scan('SCANNER_1','B-NEW');
+  const pending=twin.snapshot().pendingRefunds[0];
+  for(const code of ['B001','B-NEW','B001A','X5','ACT-UNDO','MOD-REFUND'])twin.scan('SCANNER_1',code);
+  assert.equal(twin.snapshot().summary.transactions,2);
+  assert.equal(twin.scan('SCANNER_2','B-NEW')?.quantity,1);
+  twin.scan('SCANNER_2','MOD-REFUND');twin.scan('SCANNER_2','S001');twin.scan('SCANNER_2','S001');
+  assert.equal(twin.snapshot().summary.transactions,3);
+  const lookup={date:pending.date,query:'B001',halfOnly:false,page:0};
+  for(const query of ['B001','b-new']){
+   const matches=guarded.findRefundSales({...lookup,query}).rows;
+   assert.deepEqual(matches.map(row=>row.sku_snapshot),['B-NEW','B001']);
+  }
+  assert.equal(guarded.findRefundSales({...lookup,query:'B00'}).rows.length,0);
+  assert.equal(guarded.findRefundSales({...lookup,manual:true}).rows.length,2);
+  assert.throws(()=>twin.confirmRefund(pending.id,similar.id,similar.tx_uid,1),/不符/);
+  assert.equal(twin.confirmRefund(pending.id,old.id,old.tx_uid,1).subtotal_cents,-200);
+  assert.equal(twin.scan('SCANNER_1','B-NEW')?.quantity,1);
+  const queued=twin.snapshot().pendingRefunds[0];
+  twin.setRefundManual(queued.id,true);
+  assert.throws(()=>twin.confirmRefund(queued.id,similar.id,similar.tx_uid,1),/失效/);
+  twin.dismissRefund(twin.snapshot().pendingRefunds[0].id);
+  assert.equal(twin.scan('SCANNER_2','B001A')?.quantity,1);
+ }finally{twin.close();guarded.close();}
  assert.equal(ledger.products().length,47);assert.equal(ledger.db.pragma('journal_mode',{simple:true}),'wal');assert.equal(ledger.db.pragma('foreign_keys',{simple:true}),1);
  assert.equal(ledger.db.pragma('synchronous',{simple:true}),2);
  const result=engine.dualFire();assert.equal(result.passed,true);assert.equal(ledger.today(new Date(now)).summary.revenue,1150);
@@ -78,6 +109,27 @@ async function test(){
  assert.equal(ledger.findRefundSales(search).rows[0].refundable,3);
  engine.manualUndo(halfPrice.id,halfPrice.tx_uid);
  assert.equal(ledger.today(new Date(now)).summary.revenue,beforeHalfPrice.revenue+402);
+ const legacyProduct=ledger.product('B003')!,unrelatedProduct=ledger.product('B004')!;
+ const legacyAt=new Date(now);
+ ledger.record(legacyProduct,'SCANNER_2',1,'REFUND',legacyAt);
+ const legacySale=ledger.record(legacyProduct,'SCANNER_1',2,'SALE',legacyAt);
+ const unrelatedSale=ledger.record(unrelatedProduct,'KEYBOARD',1,'SALE',legacyAt);
+ const legacyRefund=ledger.record(legacyProduct,'SCANNER_2',1,'REFUND',legacyAt);
+ assert.equal(legacyRefund.refund_of,null);
+ const laterSale=ledger.record(legacyProduct,'KEYBOARD',1,'SALE',legacyAt);
+ const reviewSearch={date:legacySale.business_date,query:legacyProduct.sku,halfOnly:false,page:0};
+ assert.equal(ledger.findRefundSales(reviewSearch).rows.find(row=>row.id===legacySale.id)?.review_required,1);
+ const beforeLegacyVoid=ledger.today(legacyAt).summary;
+ assert.throws(()=>engine.manualUndo(legacySale.id,legacySale.tx_uid),/先核对旧账/);
+ assert.throws(()=>ledger.undo('SCANNER_1',legacyAt),/先核对旧账/);
+ assert.equal(ledger.get(legacySale.id).is_voided,0);
+ assert.equal(ledger.get(legacyRefund.id).is_voided,0);
+ assert.deepEqual(ledger.today(legacyAt).summary,beforeLegacyVoid);
+ engine.manualUndo(unrelatedSale.id,unrelatedSale.tx_uid);
+ engine.manualUndo(laterSale.id,laterSale.tx_uid);
+ engine.manualUndo(legacyRefund.id,legacyRefund.tx_uid);
+ engine.manualUndo(legacySale.id,legacySale.tx_uid);
+ assert.equal(ledger.get(legacySale.id).is_voided,1);
  engine.openRefund();
  const [manualRequest]=engine.snapshot().pendingRefunds;
  engine.dismissRefund(manualRequest.id);

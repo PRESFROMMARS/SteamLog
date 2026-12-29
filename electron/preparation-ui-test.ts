@@ -43,7 +43,7 @@ async function acceptance(window:BrowserWindow){
  const dashboardButton="[...document.querySelectorAll('button')].find(b=>b.textContent==='明日备货推荐')";
  const waitFor=(condition:string)=>eventually(()=>js(condition),condition);
  await waitFor('!!'+navigationButton);
- assert.equal(await js("document.querySelectorAll('nav button').length"),5);
+ assert.equal(await js("document.querySelectorAll('nav button').length"),6);
  assert.equal(await js("document.querySelector('.app-header').textContent.includes('模拟测试')"),false);
  assert.equal(await js("typeof window.steam.dualFire"),'undefined');
  assert.equal(await js("typeof window.steam.seedDemo"),'undefined');
@@ -61,12 +61,30 @@ async function acceptance(window:BrowserWindow){
  assert.equal(await js("document.querySelector('.preparation-supplement-toggle').textContent.trim()"),'补录缺货或休息日');
  assert.equal(await js("!!document.querySelector('.daily-preparation')"),false);
  const salesOnly=await js('window.steam.preparation(10)');assert(salesOnly.total>0);assert.equal(salesOnly.includesToday,false);
+ await js("document.querySelector('.preparation-review summary').click()");
+ await waitFor("!!document.querySelector('.preparation-review tbody tr')");
+ assert.match(await js("document.querySelector('.preparation-review').textContent"),/含演示数据/);
+ assert.equal(await js("document.querySelectorAll('.preparation-review tbody tr').length"),46);
+ assert.equal(await js("document.documentElement.scrollWidth<=innerWidth"),true);
+ fs.writeFileSync(path.join(root,'review-small.png'),(await window.webContents.capturePage()).toPNG());
+ for(const buffer of [0,10]){
+  await js(`(()=>{const s=document.querySelector('.preparation-tools select');s.value='${buffer}';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await waitFor(`document.querySelector('.preparation-review[open]')?.textContent.includes('按 ${buffer}% 余量')`);
+ }
+ await js("document.querySelector('.preparation-review summary').click()");
+ await js("document.querySelector('.preparation-supplement-toggle').click()");
+ await waitFor("document.querySelector('.completed-day input')?.disabled===false");
+ await js("document.querySelector('.completed-day input').click()");
+ await js("document.querySelector('.daily-save .primary').click()");
+ await waitFor("document.querySelector('.daily-preparation .notice[role=status]')?.textContent.includes('今日销量已纳入明日备货')");
  await js("[...document.querySelectorAll('nav button')].find(b=>b.textContent==='今日看板').click()");
- assert.equal(await js("document.querySelector('.closeout-status').textContent"),'');
+ await waitFor("document.querySelector('.closeout-status')?.textContent==='已纳入备货 · 待日结'");
+ const preparationOnly=(await js('window.steam.snapshot()')).dashboard;
+ assert(preparationOnly.preparationCompleted);assert.equal(preparationOnly.closedOut,false);
  await js("[...document.querySelectorAll('.dashboard-tools button')].find(b=>b.textContent==='收工日结').click()");
  await waitFor("document.querySelector('.closeout-card')?.textContent.includes('当天扫码销量已纳入备货计算')");
  await js("document.querySelector('.closeout-card .form-actions .primary').click()");
- await waitFor("document.querySelector('.closeout-status')?.textContent==='今日已收工'");
+ await waitFor("document.querySelector('.closeout-status')?.textContent==='今日已日结'");
  await js(navigationButton+'.click()');
  await waitFor("document.querySelector('.preparation-tools .note')?.textContent.includes('今日记录已纳入推荐')");
  const before=await js('window.steam.preparation(10)');
@@ -79,7 +97,7 @@ async function acceptance(window:BrowserWindow){
  await waitFor("!!document.querySelector('.daily-record-table tbody tr') && document.querySelector('.daily-preparation').getAttribute('aria-busy')==='false'");
  const snapshot=await js('window.steam.snapshot()'),product=snapshot.products.find((p:any)=>p.sku==='B001'),today=snapshot.dashboard.businessDate;
  assert.equal(await js("document.querySelector('.completed-day input').checked"),true);
- await js(`(()=>{const row=document.querySelector('.daily-record-table tr[data-product-id="${product.id}"]');const inputs=row.querySelectorAll('input[type=number]');const set=(input,value)=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));};set(inputs[0],'50');set(inputs[1],'0');row.querySelector('input[type=checkbox]').click();})()`);
+ await js(`(()=>{const row=document.querySelector('.daily-record-table tr[data-product-id="${product.id}"]');const inputs=row.querySelectorAll('input[type=number]');const set=(input,value)=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));};set(inputs[0],'50');set(inputs[1],'7');row.querySelector('input[type=checkbox]').click();})()`);
  await js("[...document.querySelectorAll('.daily-date-shortcuts button')].find(b=>b.textContent==='昨天').click()");
  assert.match(await js("document.querySelector('.daily-preparation .error').textContent"),/先保存或放弃/);
  const optionalProduct=snapshot.products.find((p:any)=>p.sku==='B002');
@@ -89,9 +107,11 @@ async function acceptance(window:BrowserWindow){
  await js("[...document.querySelectorAll('.preparation-supplement button')].find(b=>b.textContent==='继续填写').click()");
  await js("document.querySelector('.daily-save .primary').click()");
  await waitFor("!!document.querySelector('.daily-preparation .notice[role=status]') && document.querySelector('.daily-preparation').getAttribute('aria-busy')==='false'");
- const saved=await js(`window.steam.preparationDay(${JSON.stringify(today)})`);assert(saved.completed);const savedItem=saved.products.find((r:any)=>r.productId===product.id);assert.equal(savedItem.prepared,50);assert.equal(savedItem.remaining,0);assert(savedItem.stockout);
+ const saved=await js(`window.steam.preparationDay(${JSON.stringify(today)})`);assert(saved.completed);const savedItem=saved.products.find((r:any)=>r.productId===product.id);assert.equal(savedItem.prepared,50);assert.equal(savedItem.remaining,7);assert(savedItem.stockout);
  const optionalItem=saved.products.find((row:any)=>row.productId===optionalProduct.id);
  assert(optionalItem.stockout);assert.equal(optionalItem.prepared,null);assert.equal(optionalItem.remaining,null);
+ const edited=(await js('window.steam.snapshot()')).dashboard;
+ assert(edited.preparationChanged&&edited.preparationCompleted&&!edited.closeoutChanged);
  window.setSize(1440,960);await new Promise(r=>setTimeout(r,150));fs.writeFileSync(path.join(root,'daily-records-desktop.png'),(await window.webContents.capturePage()).toPNG());
  // Changing a date to a closure must ignore incomplete edits to the now-hidden quantity fields.
  await js("[...document.querySelectorAll('.daily-date-shortcuts button')].find(b=>b.textContent==='昨天').click()");

@@ -70,8 +70,25 @@ internal static class RawScannerListener
         if (key >= 0x41 && key <= 0x5A) return (char)key;
         if (key >= 0x30 && key <= 0x39) return shift ? ")!@#$%^&*("[key - 0x30] : (char)key;
         if (key >= 0x60 && key <= 0x69) return (char)('0' + key - 0x60);
-        if (key == 0xBD) return shift ? '_' : '-';
-        if (key == 0x6D) return '-';
+        switch (key)
+        {
+            case 0xBA: return shift ? ':' : ';';
+            case 0xBB: return shift ? '+' : '=';
+            case 0xBC: return shift ? '<' : ',';
+            case 0xBD: return shift ? '_' : '-';
+            case 0xBE: return shift ? '>' : '.';
+            case 0xBF: return shift ? '?' : '/';
+            case 0xC0: return shift ? '~' : '`';
+            case 0xDB: return shift ? '{' : '[';
+            case 0xDC: return shift ? '|' : '\\';
+            case 0xDD: return shift ? '}' : ']';
+            case 0xDE: return shift ? '"' : '\'';
+            case 0x6A: return '*';
+            case 0x6B: return '+';
+            case 0x6D: return '-';
+            case 0x6E: return '.';
+            case 0x6F: return '/';
+        }
         return '\0';
     }
     static void ReadInput(IntPtr input)
@@ -95,8 +112,9 @@ internal static class RawScannerListener
             if (v == 255 || key.MakeCode == 255 || buffer.Control || buffer.Alt) { buffer.Clear(); return; }
             // Keyboard auto-repeat must not become a synthetic scanner burst.
             if (!buffer.Down.Add(v)) { buffer.Slow = true; return; }
+            // Firmware can send F9 ahead of a barcode so the renderer can suppress its keyboard copy.
+            if (v == 0x78) { buffer.Clear(); return; }
             long now = Millis;
-            if (buffer.Last != 0 && now - buffer.Last > 300) buffer.Clear();
             if (buffer.Last != 0 && now - buffer.Last > 35) buffer.Slow = true;
             if (v == 0x0D || v == 0x09)
             {
@@ -104,6 +122,10 @@ internal static class RawScannerListener
                 {
                     long stamp = (DateTime.UtcNow.Ticks - 621355968000000000L) / 10000;
                     Emit("{\"type\":\"scan\",\"hDevice\":" + Quote("0x" + header.Device.ToInt64().ToString("X", CultureInfo.InvariantCulture)) + ",\"deviceName\":" + Quote(buffer.Name) + ",\"barcode\":" + Quote(buffer.Text.ToString()) + ",\"burstMs\":" + (now - buffer.First).ToString(CultureInfo.InvariantCulture) + ",\"ts\":" + stamp.ToString(CultureInfo.InvariantCulture) + "}");
+                }
+                else if (buffer.Slow && buffer.Name.Length > 0)
+                {
+                    Emit("{\"type\":\"scan-rejected\",\"hDevice\":" + Quote("0x" + header.Device.ToInt64().ToString("X", CultureInfo.InvariantCulture)) + ",\"deviceName\":" + Quote(buffer.Name) + "}");
                 }
                 buffer.Clear(); return;
             }
@@ -125,7 +147,7 @@ internal static class RawScannerListener
                 if (Parent != null && Parent.HasExited) Environment.Exit(0);
                 long now = Millis;
                 foreach (DeviceBuffer b in Buffers.Values) if (b.Last != 0 && now - b.Last > 300) b.Clear();
-                if (now - LastPulse >= 5000) { Emit("{\"type\":\"heartbeat\"}"); LastPulse = now; }
+                if (now - LastPulse >= 250) { Emit("{\"type\":\"heartbeat\"}"); LastPulse = now; }
             }
             if (message == WM_DEVICE_CHANGE && wParam.ToInt32() == 2)
             {

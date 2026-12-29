@@ -22,14 +22,22 @@ async function test(){
   get:(key:string)=>String(db!.db.prepare('SELECT value FROM settings WHERE key=?').pluck().get(key)??''),
   save:(values:Record<string,string>)=>{for(const changed of db!.saveScannerMappings(values,keys))engine.resetRemappedScanner(changed);}
  };
- let clock=1000;const channels=new HardwareChannels(store,()=>notifications++,()=>clock);
+ let clock=1000;const channels=new HardwareChannels(store,()=>notifications++,()=>clock,undefined,gun=>engine.disconnect(gun));
  const packet=(device:number,barcode:string,handle=device):RawScan=>({type:'scan',hDevice:'0x'+handle.toString(16),deviceName:'\\\\?\\HID#VID_1234&PID_5678#SERIAL_'+device,barcode,burstMs:18,ts:Date.now()});
  const route=(p:RawScan)=>{const decoded=parseRawPacket(JSON.stringify(p));assert.equal(decoded.type,'scan');const result=channels.receive(decoded as RawScan);if(result.channel&&!result.calibrated)engine.scan(result.channel,p.barcode);return result;};
  assert.equal(route(packet(99,'B001')).channel,null);
  assert.deepEqual(channels.mappings(),{SCANNER_1:'',SCANNER_2:''});
  channels.calibrate('SCANNER_1');assert(route(packet(1,'B001')).calibrated);
  channels.calibrate('SCANNER_2');assert(route(packet(2,'S001')).calibrated);
+ const rejected={type:'scan-rejected',hDevice:packet(2,'').hDevice,deviceName:packet(2,'').deviceName};
+ assert.deepEqual(parseRawPacket(JSON.stringify(rejected)),rejected);
+ assert.equal(channels.channelFor(rejected.deviceName),'SCANNER_2');
+ assert.equal(channels.channelFor(packet(99,'').deviceName),undefined);
  assert.equal(parseRawPacket(JSON.stringify(packet(1,'A'))).type,'scan');
+ assert.equal((parseRawPacket(JSON.stringify(packet(1,'PORK/2026.01+X'))) as RawScan).barcode,'PORK/2026.01+X');
+ const ascii=Array.from({length:94},(_,index)=>String.fromCharCode(33+index)).join('');
+ assert.equal((parseRawPacket(JSON.stringify(packet(1,ascii))) as RawScan).barcode,ascii);
+ for(const invalid of ['含汉字','PACK A','AB\nCD','PACK\n'])assert.throws(()=>parseRawPacket(JSON.stringify(packet(1,invalid))));
  route(packet(1,'MUL-05'));route(packet(2,'S001'));route(packet(1,'B001'));
  const rows=db.db.prepare('SELECT scanner_id,sku_snapshot,quantity FROM transactions ORDER BY id DESC LIMIT 2').all() as {scanner_id:string;sku_snapshot:string;quantity:number}[];assert.deepEqual(rows,[{scanner_id:'SCANNER_1',sku_snapshot:'B001',quantity:5},{scanner_id:'SCANNER_2',sku_snapshot:'S001',quantity:1}]);
  const count=()=>Number((db!.db.prepare('SELECT count(*) n FROM transactions').get() as {n:number}).n);const before=count();route(packet(3,'B001'));assert.equal(count(),before);assert.equal(channels.list().find(d=>d.deviceName.endsWith('_3'))!.channel,null);
@@ -42,6 +50,27 @@ async function test(){
  const restarted=new HardwareChannels(store,()=>{});assert.equal(restarted.list().length,4);assert(restarted.list().every(d=>!d.connected));assert.equal(restarted.receive(packet(1,'B001',999)).channel,'SCANNER_1');const firstDevice=()=>restarted.list().find(d=>d.deviceName===packet(1,'').deviceName)!;assert.equal(firstDevice().hDevice,'0x3e7');restarted.remove(packet(1,'').deviceName,'0x3e7');assert.equal(firstDevice().connected,false);assert(notifications>0);
  for(const line of ['null','{}',JSON.stringify({...packet(1,'B001'),burstMs:-1}),JSON.stringify({...packet(1,'B001'),barcode:'A'.repeat(129)}),JSON.stringify({...packet(1,'B001'),deviceName:'not hardware'})])assert.throws(()=>parseRawPacket(line));
  assert.deepEqual(parseRawPacket('{"type":"ready","platform":"win32-raw-input"}'),{type:'ready'});assert.deepEqual(parseRawPacket('{"type":"heartbeat"}'),{type:'heartbeat'});
+ // Pulling one gun must not cancel the other gun's pending command.
+ route(packet(1,'MOD-HALF'));route(packet(2,'MUL-05'));
+ channels.remove(packet(1,'').deviceName,'0x1');
+ assert.equal(engine.states.SCANNER_1.halfPrice,false);
+ assert.equal(engine.states.SCANNER_2.multiplier,5);
+ route(packet(2,'B001',200));assert.equal(engine.snapshot().recent[0].quantity,1);
+ for(const code of ['MOD-WASTE','MOD-REFUND','MUL-05','MOD-HALF']){
+  route(packet(1,code));channels.disconnected();route(packet(1,'B001'));
+  const tx=engine.snapshot().recent[0];
+  assert.deepEqual([tx.tx_type,tx.quantity,tx.subtotal_cents,engine.pendingRefundCount],['SALE',1,200,0]);
+ }
+ const transition=new ForegroundScanGuard(()=>clock);
+ for(const ms of [0,40,115,370]){
+  transition.raw('B001');transition.disconnect();clock+=ms;
+  assert(transition.lateCopy('b001'));
+  assert(!transition.lateCopy('B001'),'do not swallow a subsequent repeat');
+ }
+ transition.raw('B001');transition.raw('MUL-05');transition.disconnect();
+ assert(!transition.lateCopy('B001'),'an older SKU is not the handover copy');
+ transition.raw('B001');transition.witness('B001',()=>assert.fail('paired copy'));transition.disconnect();
+ assert(!transition.lateCopy('B001'));
  const guard=new ForegroundScanGuard();let delivered=0;guard.raw('B001');await guard.foreground('KEYBOARD','b001',true,()=>{delivered++;});assert.equal(delivered,0);
  const waiting=guard.foreground('KEYBOARD','S001',true,()=>{delivered++;});guard.raw('S001');await waiting;assert.equal(delivered,0);
  const formEntry=guard.foreground('SCANNER_1','B002',true,()=>{delivered++;},true);guard.raw('B002');await formEntry;assert.equal(delivered,0);

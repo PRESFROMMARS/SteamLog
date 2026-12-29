@@ -12,7 +12,9 @@ export class WinRawScannerService {
  private child:ChildProcess|null=null;private stopped=false;private retry:ReturnType<typeof setTimeout>|null=null;private readyTimer:ReturnType<typeof setTimeout>|null=null;private heartbeat:ReturnType<typeof setInterval>|null=null;private failures=0;
  private status:RawInputStatus=standardStatus(process.platform);
  readonly channels:HardwareChannels;
- constructor(private root:string,private project:string,private source:string,store:MappingStore,private scan:(gun:GunId,code:string,acceptedAt:number)=>void,private seen:(code:string)=>void,private changed:(status:RawInputStatus)=>void,private log:(context:string,error:unknown)=>void,private rejected:(message:string)=>void=()=>{}){this.channels=new HardwareChannels(store,()=>this.publish(),Date.now,this.log);}
+ constructor(private root:string,private project:string,private source:string,store:MappingStore,private scan:(gun:GunId,code:string,acceptedAt:number)=>void,private seen:(code:string)=>void,private changed:(status:RawInputStatus)=>void,private log:(context:string,error:unknown)=>void,private rejected:(message:string,gun?:GunId)=>void=()=>{},private reset?:(gun:GunId)=>void){
+  this.channels=new HardwareChannels(store,()=>this.publish(),Date.now,this.log,reset);
+ }
  info():RawInputStatus{return {...this.status,devices:this.channels.list(),mappings:this.channels.mappings(),calibrating:this.channels.calibrating,calibrationExpiresAt:this.channels.calibrationExpiresAt};}
  private publish(){this.changed(this.info());}
  calibrate(gun:GunId|null){if(!this.status.active)throw Error('扫码枪尚未连接，请等待连接成功后再绑定。');this.channels.calibrate(gun);}
@@ -40,14 +42,23 @@ export class WinRawScannerService {
    let input='',failed=false,lastPulse=Date.now();let watchdog:ReturnType<typeof setInterval>|undefined;
    const fail=(error:unknown)=>{if(failed||this.stopped)return;failed=true;if(watchdog)clearInterval(watchdog);if(this.readyTimer)clearTimeout(this.readyTimer);this.readyTimer=null;this.child=null;child.kill();this.fallback(error);};
    this.readyTimer=setTimeout(()=>fail(Error('扫码枪监听程序连接超时，正在重试。')),10000);
-   watchdog=setInterval(()=>{if(this.stopped){if(watchdog)clearInterval(watchdog);}else if(Date.now()-lastPulse>15000)fail(Error('扫码枪监听程序失去响应，正在重新连接。'));},5000);
+   // The Windows helper pulses every 250–300 ms. Keep the separate startup
+   // timeout so a cold first launch is not mistaken for a stalled listener.
+   watchdog=setInterval(()=>{
+    if(this.stopped){if(watchdog)clearInterval(watchdog);}
+    else if(this.status.active&&Date.now()-lastPulse>1050)fail(Error('扫码枪监听程序失去响应，正在重新连接。'));
+   },125);
    child.stdout!.setEncoding('utf8');child.stdout!.on('data',(chunk:string)=>{
     if(failed||this.stopped)return;
     input+=chunk;if(input.length>65536){fail(Error('扫码枪监听数据异常，正在重新连接。'));return;}
     let end:number;while((end=input.indexOf('\n'))>=0){const line=input.slice(0,end).replace(/\r$/,'');input=input.slice(end+1);if(!line)continue;
      try{const p=parseRawPacket(line);lastPulse=Date.now();if(p.type==='heartbeat')continue;if(p.type==='ready'){if(this.readyTimer)clearTimeout(this.readyTimer);this.readyTimer=null;this.status={...this.status,active:true,state:'ready',message:'扫码枪监听已就绪。扫描条码后会识别设备。'};this.publish();}
       else if(p.type==='removed')this.channels.remove(p.deviceName,p.hDevice);
-      else if(this.status.active)this.receive(p);
+      else if(this.status.active&&p.type==='scan-rejected'){
+       const gun=this.channels.channelFor(p.deviceName);
+       if(gun)this.reset?.(gun);
+       if(gun||this.channels.calibrating)this.rejected('本次扫码未记录。请重扫；如反复出现，请检查扫码枪字符间隔和回车后缀。',gun);
+      }else if(this.status.active&&p.type==='scan')this.receive(p);
      }catch(error){this.log('raw-input packet',error);this.status.message=`本次扫码未记录：${readableError(error)}`;this.publish();this.rejected(this.status.message);}
     }
    });

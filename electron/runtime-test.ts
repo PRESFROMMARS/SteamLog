@@ -61,14 +61,35 @@ async function acceptance(window:BrowserWindow){
  await waitFor("!!document.querySelector('.export-result')");
  await evaluate("[...document.querySelectorAll('.range-pills button')].find(button=>button.textContent==='今天').click()");
  await waitFor("!document.querySelector('.export-result')");
+ const [minimumWidth,minimumHeight]=window.getMinimumSize();
+ window.setSize(minimumWidth,minimumHeight);
+ await waitFor(`outerWidth<=${minimumWidth} && outerHeight<=${minimumHeight}`);
+ await evaluate("document.querySelector('.analytics-calendar-trigger[data-field=start]').click()");
+ await waitFor("!!document.querySelector('.analytics-calendar-popover input[aria-label=开始日期]')");
+ await waitFor(`(()=>{
+  const popover=document.querySelector('.analytics-calendar-popover');
+  const {top,right,bottom,left}=popover.getBoundingClientRect();
+  return getComputedStyle(popover).opacity==='1' && top>=0 && left>=0 && right<=innerWidth+1 && bottom<=innerHeight+1;
+ })()`);
+ fs.writeFileSync(path.join(root,'analytics-calendar-minimum.png'),(await window.webContents.capturePage()).toPNG());
+ assert(await evaluate(`(()=>{
+  const popover=document.querySelector('.analytics-calendar-popover');
+  const before=scrollY;
+  popover.scrollTop=popover.scrollHeight;
+  const bounds=popover.getBoundingClientRect();
+  const footer=popover.querySelector('.analytics-calendar-footer').getBoundingClientRect();
+  return getComputedStyle(popover).overflowY==='auto' && footer.bottom<=bounds.bottom+1 && before===scrollY;
+ })()`));
  await evaluate(`(()=>{
   const input=document.querySelector('input[aria-label="开始日期"]');
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'1900-01-01');
   input.dispatchEvent(new Event('input',{bubbles:true}));
  })()`);
+ await evaluate("document.querySelector('.analytics-calendar-popover input[aria-label=开始日期]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))");
  await waitFor("document.querySelector('.analytics-view [role=alert]')?.textContent.includes('统计范围过长')");
  await evaluate("[...document.querySelectorAll('.analytics-controls button')].find(button=>button.textContent==='按月').click()");
  await waitFor("!!document.querySelector('.range-kpis') && !document.querySelector('.analytics-view [role=alert]')");
+ window.setSize(1440,960);
  await evaluate("[...document.querySelectorAll('nav button')].find(button=>button.textContent==='今日看板').click()");
  const firstId=before.recent[0].id;
  const row=(id:number)=>`document.querySelector('.recent-scans tr[data-transaction-id="${id}"]')`;
@@ -111,6 +132,10 @@ async function acceptance(window:BrowserWindow){
  await evaluate("document.querySelector('.scan-list-actions button').click()");
  const nextPage="[...document.querySelectorAll('.scan-list-pagination button')].find(button=>button.textContent==='下一页')";
  await waitFor(`${nextPage} && !${nextPage}.disabled`);
+ const pinned=await evaluate("document.querySelector('.recent-scans tbody tr').dataset.transactionId");
+ await evaluate("window.steam.scan('SCANNER_2','B002')");
+ await waitFor("document.querySelector('.scan-list-actions')?.textContent.includes('有新流水')");
+ assert.equal(await evaluate("document.querySelector('.recent-scans tbody tr').dataset.transactionId"),pinned);
  await evaluate(`${nextPage}.click()`);
  await waitFor(`!!${row(firstId)}`);
  await evaluate(`(()=>{
@@ -122,6 +147,9 @@ async function acceptance(window:BrowserWindow){
  })()`);
  await waitFor(`!!${row(firstId)} && !${row(secondId)} && !document.querySelector('.scan-list-pagination')`);
  await evaluate(`${row(firstId)}.querySelector('button').click()`);
+ await waitFor(`document.querySelector('dialog[open] h2')?.textContent.includes('第 ${firstId} 笔')`);
+ assert.equal((await evaluate(`window.steam.todayTransactions({scanner:'ALL',product:'B001',from:'',to:'',page:0})`)).rows[0].is_voided,0);
+ await evaluate("document.querySelector('dialog[open] .primary').click()");
  await waitFor(`${row(firstId)}?.classList.contains('voided')`);
  const rows=(await evaluate("window.steam.todayTransactions({scanner:'ALL',product:'',from:'',to:'',page:1})")).rows;
  assert.equal(rows.find((tx:{id:number})=>tx.id===firstId).is_voided,1);
@@ -138,7 +166,7 @@ async function acceptance(window:BrowserWindow){
  await evaluate("window.steam.scan('SCANNER_1','B003')");
  await waitFor("document.querySelector('.closeout-status')?.textContent==='日结后有变动'");
  await evaluate("[...document.querySelectorAll('.dashboard-tools button')].find(b=>b.textContent==='更新日结并备份').click()");
- await waitFor("!!document.querySelector('.closeout-backup.notice') && document.querySelector('.closeout-status')?.textContent==='今日已收工'");
+ await waitFor("!!document.querySelector('.closeout-backup.notice') && document.querySelector('.closeout-status')?.textContent==='今日已日结'");
  let updatedBackup=(await evaluate('window.steam.systemInfo()')).backups.find((b:{trigger:string})=>b.trigger==='closeout').filename;
  assert.notEqual(updatedBackup,previousBackup);
 
@@ -219,6 +247,8 @@ async function acceptance(window:BrowserWindow){
  const original=discounted.recent[0];
  await evaluate("window.steam.scan('SCANNER_1','MOD-REFUND').then(()=>window.steam.scan('SCANNER_1','MOD-HALF')).then(()=>window.steam.scan('SCANNER_1','B001'))");
  await waitFor("document.querySelector('dialog[open] h2')?.textContent==='按原销售流水退款'");
+ await evaluate("window.steam.scan('SCANNER_1','B001')");
+ await waitFor("document.querySelector('dialog[open] .scan-status-bar')?.textContent.includes('先确认或取消')");
  assert.equal((await state()).summary.revenue,discounted.summary.revenue);
  await evaluate("window.steam.scan('SCANNER_2','MOD-REFUND').then(()=>window.steam.scan('SCANNER_2','S001'))");
  await waitFor("document.querySelector('dialog[open] .note')?.textContent.includes('另有 1 笔退款待处理')");
@@ -245,6 +275,16 @@ async function acceptance(window:BrowserWindow){
  assert.equal(bothRefunded.pendingRefunds.length,0);
  assert.equal(bothRefunded.recent[0].refund_of,secondId);
  assert.equal(bothRefunded.recent[0].scanner_id,'SCANNER_2');
+ window.setSize(960,680);
+ await evaluate("window.steam.scan('SCANNER_1','MUL-05').then(()=>window.steam.scan('SCANNER_1','MOD-REFUND')).then(()=>window.steam.scan('SCANNER_1','B002'))");
+ await waitFor("document.querySelectorAll('dialog[open] tbody button').length===30");
+ await evaluate("document.querySelector('dialog[open] tbody button').click()");
+ await waitFor("document.querySelector('dialog .refund-limit')?.textContent.includes('还差 4 件')");
+ assert.equal(await evaluate("document.querySelector('.refund-amount input').value"),'5');
+ assert(await evaluate("document.querySelector('dialog .primary').disabled && document.querySelector('dialog .primary').getBoundingClientRect().bottom<=innerHeight"));
+ await evaluate("document.querySelector('dialog .icon-button').click()");
+ await waitFor("!document.querySelector('dialog[open]')");
+ window.setSize(1440,960);
  const refundCSV=await evaluate(`window.steam.exportCSV('transactions',${JSON.stringify({start:date,end:date})})`);
  assert(fs.readFileSync(refundCSV,'utf8').includes(`"HALF_PRICE","${original.tx_uid}"`));
  const closedDraft=await evaluate(`window.steam.preparationDay(${JSON.stringify(date)})`);
@@ -254,9 +294,39 @@ async function acceptance(window:BrowserWindow){
  assert.equal(closeout.includedInPreparation,false);
  assert.equal(closeout.summary.revenue,bothRefunded.summary.revenue);
  assert.equal(closeout.summary.units,bothRefunded.summary.items);
- await waitFor("document.querySelector('.closeout-status')?.textContent==='今日已收工'");
+ await waitFor("document.querySelector('.closeout-status')?.textContent==='今日已日结'");
  await evaluate("[...document.querySelectorAll('nav button')].find(b=>b.textContent==='商品与条码板').click()");
  await waitFor("!!document.querySelector('.manager-tools')");
+ // Interleave the keyboard copies of two scanner packets. Use a real
+ // carriage-return character so Chromium will submit an unprotected form.
+ const rawStatus=await evaluate("window.steam.rawInputInfo()");
+ const sendKeys=async(keys:string[])=>{
+  for(const keyCode of keys){
+   window.webContents.sendInputEvent({type:'keyDown',keyCode});
+   if(keyCode.length===1||keyCode==='Enter')window.webContents.sendInputEvent({type:'char',keyCode:keyCode==='Enter'?'\r':keyCode});
+   window.webContents.sendInputEvent({type:'keyUp',keyCode});
+  }
+  await new Promise(resolve=>setTimeout(resolve,150));
+ };
+ window.webContents.send('raw-input:event',{...rawStatus,active:true,state:'ready'});
+ await evaluate("document.querySelector('.products-view .row-actions button').click()");
+ await waitFor("!!document.querySelector('dialog[open] .product-form')");
+ const codeInput="document.querySelector('dialog[open] .product-form [data-initial-focus]')";
+ const skuBefore=await evaluate(codeInput+".value");
+ for(const prefix of [[],['F9']]){
+  await sendKeys([...prefix,'B',...prefix,...'S00001','Enter','1','Enter']);
+  assert.equal(await evaluate(codeInput+"?.value"),skuBefore);
+ }
+ const priceInput="document.querySelector('dialog[open] .product-form [inputmode=decimal]')";
+ const priceBefore=await evaluate(priceInput+".value");
+ await evaluate(priceInput+".focus();"+priceInput+".setSelectionRange(0,0)");
+ await sendKeys([...'BS00001','Enter','1','Enter']);
+ assert.equal(await evaluate(priceInput+"?.value"),priceBefore);
+ await evaluate("document.querySelector('.product-form button.primary').focus()");
+ await sendKeys(['F9','F9',...'BS000011','Enter','Enter']);
+ assert.equal(await evaluate(priceInput+"?.value"),priceBefore);
+ await evaluate("document.querySelector('.product-form button[type=button]').click()");
+ window.webContents.send('raw-input:event',rawStatus);
  await evaluate("document.querySelector('.manager-tools .primary').click()");
  await evaluate(`(()=>{
   const edit=(input,value)=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));};
@@ -272,8 +342,16 @@ async function acceptance(window:BrowserWindow){
  await waitFor("document.querySelector('dialog[open] h2')?.textContent==='确认移除商品'");
  await evaluate("document.querySelector('dialog[open] [data-initial-focus]').click()");
  assert.equal((await state()).products.length,47);
+ for(const [sku,name] of [['PK-SMALL','鲜肉包 Small'],['PK-LARGE','鲜肉包 Large']]){
+  const product={sku,name,category:'测试规格',price:'2.50',sort_order:100,is_active:1};
+  await evaluate(`window.steam.saveProduct(${JSON.stringify(product)})`);
+ }
  await evaluate("[...document.querySelectorAll('.subnav button')].find(b=>b.textContent==='柜台条码板').click()");
- await waitFor("document.querySelectorAll('.counter-barcode').length===57 && !!document.querySelector('.counter-controls svg[aria-label=\"Code 128: MOD-HALF\"]')");
+ await waitFor("document.querySelectorAll('.counter-barcode').length===59 && !!document.querySelector('.counter-controls svg[aria-label=\"Code 128: MOD-HALF\"]')");
+ assert.deepEqual(await evaluate(`Object.fromEntries([...document.querySelectorAll('.counter-card')]
+  .filter(card=>card.querySelector('.counter-card-code').textContent.startsWith('PK-'))
+  .map(card=>[card.querySelector('.counter-card-code').textContent,card.querySelector('.counter-card-name').textContent]))`),
+  {'PK-SMALL':'鲜肉包 Small','PK-LARGE':'鲜肉包 Large'});
  const printToPDF=window.webContents.printToPDF.bind(window.webContents);
  for(const [paper,columns] of [['Letter',4],['A4',4],['Letter',3],['A4',3]]){
   await evaluate(`(()=>{
@@ -282,6 +360,13 @@ async function acceptance(window:BrowserWindow){
    paper.value='${paper}';paper.dispatchEvent(new Event('change',{bubbles:true}));
   })()`);
   await waitFor(`document.querySelector('.counter-sheet').style.getPropertyValue('--counter-columns')==='${columns}' && [...document.querySelectorAll('style')].some(s=>s.textContent.includes('size: ${paper} portrait'))`);
+  const wideCard=await evaluate(`(()=>{
+   const svg=document.querySelector('.counter-products svg[aria-label="Code 128: PK-SMALL"]');
+   return {span:Number(svg.parentElement.style.getPropertyValue('--counter-span')),mm:parseFloat(svg.style.width),modules:svg.viewBox.baseVal.width};
+  })()`) as {span:number;mm:number;modules:number};
+  assert.equal(wideCard.span,2);
+  assert(wideCard.mm/wideCard.modules>=.65);
+  assert(wideCard.mm<=(columns===4?(paper==='A4'?100:102.95):127));
   let unlock!:()=>void;
   const held=new Promise<void>(resolve=>{unlock=resolve;});
   window.webContents.printToPDF=async options=>{await held;return printToPDF(options);};
@@ -296,6 +381,6 @@ async function acceptance(window:BrowserWindow){
   fs.copyFileSync(path.join(root,'exports',output[0]),path.join(root,`${paper}-${columns}.pdf`));
  }
  window.webContents.printToPDF=printToPDF;
- clearTimeout(deadline);console.log('PASS Runtime: scanner warnings and overflow, CSV range, Taipei midnight closeout, stale drafts after restore, product dialogs and all four PDF exports. Shutdown backup follows.');app.quit();
+ clearTimeout(deadline);console.log('PASS Runtime: minimum-window calendar, scanner warnings and overflow, CSV range, Taipei midnight closeout, stale drafts after restore, product dialogs, and distinct variant labels in the print layouts. Shutdown backup follows.');app.quit();
 }
 require('./main');

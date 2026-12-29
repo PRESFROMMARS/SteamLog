@@ -1,5 +1,6 @@
 import {Ledger} from './database';
 import {businessTime} from './time';
+import {fillingInventory} from './filling-inventory';
 import {HALF_PRICE_BARCODE,SCANNERS,type ScannerId,type ScannerState,type EngineEvent,type RefundRequest,type Transaction} from './types';
 const gunName=(id:ScannerId)=>id==='SCANNER_1'?'1 号枪':id==='SCANNER_2'?'2 号枪':'键盘';
 const modeName={SALE:'销售',REFUND:'退款',GIFT:'赠送',WASTE:'报损'};
@@ -18,11 +19,14 @@ export class ScannerEngine {
  private timers=new Map<ScannerId,ReturnType<typeof setTimeout>>();
  private scanTimersPaused=false;
  constructor(public ledger:Ledger,private emit:(e:EngineEvent)=>void,private now=()=>Date.now(),private log:(context:string,error:unknown)=>void=()=>{}){}
- snapshot(){return {products:this.ledger.products(),...this.ledger.today(new Date(this.timestamp())),states:structuredClone(this.states),pendingRefunds:structuredClone(this.pendingRefunds)};}
+ snapshot(){return {products:this.ledger.products(),...this.ledger.today(new Date(this.timestamp())),states:structuredClone(this.states),pendingRefunds:structuredClone(this.pendingRefunds),fillingInventory:fillingInventory(this.ledger.db)};}
  replaceLedger(ledger:Ledger){this.close();this.accepted.clear();this.clearRefunds();for(const id of SCANNERS){this.reset(id);this.buffers[id]={text:'',at:0};}this.ledger=ledger;}
- notify(message:string){this.publish(message,{refresh:true});}
+ notify(message='',savedBarcodes?:string[]){this.publish(message,{refresh:true,...(savedBarcodes?{savedBarcodes}:{})});}
  reportScanFailure(message:string,id?:ScannerId){
   this.publish(id?`${gunName(id)}：${message}`:message,{scannerId:id,cue:'SCAN_FAILED',code:'SCAN_NOT_RECORDED'});
+ }
+ reportInventoryScan(id:ScannerId){
+  this.publish(`${gunName(id)}：已识别库存条码，请核对袋数后确认。`,{scannerId:id,cue:'MODIFIER_SET',code:'FILLING_BARCODE_CAPTURED'});
  }
  private publish(message:string,feedback:Omit<EngineEvent,'message'|'states'>={}){
   try{this.emit({...feedback,states:structuredClone(this.states),message});}
@@ -30,6 +34,15 @@ export class ScannerEngine {
  }
  private valid(id:ScannerId){if(!SCANNERS.includes(id))throw Error('扫码通道无效，请重新选择扫码枪。');}
  reset(id:ScannerId){clearTimeout(this.timers.get(id));this.timers.delete(id);this.states[id]=neutral();}
+ disconnect(id:ScannerId){
+  const armed=this.states[id].expiresAt!==null;
+  this.reset(id);
+  this.accepted.delete(id);
+  this.buffers[id]={text:'',at:0};
+  // An actual refund request still needs a human decision. Only discard
+  // unconsumed quantity/price/mode commands.
+  if(armed)this.publish(`${gunName(id)}：连接变化，已重置为销售 1 件。`,{scannerId:id,cue:'MODIFIER_SET'});
+ }
  resetRemappedScanner(id:ScannerId){
   this.reset(id);
   this.accepted.delete(id);
@@ -58,6 +71,10 @@ export class ScannerEngine {
   this.scheduleExpiry(id);
  }
  scan(id:ScannerId,raw:string,at=this.timestamp()){this.valid(id);if(typeof raw!=='string'||raw.length>128)throw Error('条码无效或过长，请重新扫描。');const code=raw.trim().toUpperCase();if(!code)return;
+ if(this.pendingRefunds.some(request=>request.scannerId===id)){
+  this.reportScanFailure('本次扫码未记账。请先确认或取消这把枪的退款。',id);
+  return;
+ }
  if(code==='ACT-UNDO'&&id==='KEYBOARD'){
   this.publish('当前无法识别枪号，条码撤销已暂停。请在今日看板点选要撤销的流水。',{scannerId:id,code:'UNDO_SCANNER_UNAVAILABLE'});
   return;
@@ -96,7 +113,7 @@ export class ScannerEngine {
  if(state.mode==='REFUND'){
   this.enqueueRefund(id,code,state.multiplier,state.halfPrice,at);
   this.reset(id);
-  this.notify(`${gunName(id)}：已收到退款请求，请核对原销售流水。`);
+  this.publish(`${gunName(id)}：已收到退款请求，请核对原销售流水。`,{code:'REFUND_OPENED',scannerId:id,refresh:true});
   return;
  }
  const p=this.ledger.product(code);if(!p){this.publish(`${gunName(id)}：未识别条码「${code}」，请检查商品是否启用。`,{scannerId:id,cue:'ERROR_UNKNOWN_SKU',code:'ERROR_UNKNOWN_SKU'});return;}
@@ -114,8 +131,9 @@ export class ScannerEngine {
  clearRefunds(){this.pendingRefunds=[];}
  openRefund(){
   if(this.pendingRefundCount)return;
+  this.reset('KEYBOARD');
   this.enqueueRefund('KEYBOARD','',1,false,this.timestamp());
-  this.notify('请选择原销售流水，核对退款金额。');
+  this.publish('请选择原销售流水，核对退款金额。',{code:'REFUND_OPENED',scannerId:'KEYBOARD',refresh:true});
  }
  private activeRefund(requestId:number){
   const request=this.pendingRefunds[0];
@@ -123,13 +141,20 @@ export class ScannerEngine {
   return request;
  }
  dismissRefund(requestId:number){
-  this.activeRefund(requestId);
+  const request=this.activeRefund(requestId);
   this.pendingRefunds.shift();
-  this.notify('已取消本次退款请求。');
+  this.publish('已取消本次退款请求。',{scannerId:request.scannerId,code:'REFUND_CANCELLED',refresh:true});
+ }
+ setRefundManual(requestId:number,manual:boolean){
+  const request=this.activeRefund(requestId);
+  if(!request.sku||typeof manual!=='boolean')throw Error('退款查询方式无效。');
+  // Invalidate outstanding confirmations and discard the old selection on a mode change.
+  this.pendingRefunds[0]={...request,manual,id:this.nextRefundId++};
+  this.notify();
  }
  confirmRefund(requestId:number,id:number,txUid:string,quantity:number){
   const request=this.activeRefund(requestId);
-  const tx=this.ledger.refundSale(id,txUid,quantity,request.scannerId,new Date(this.timestamp()));
+  const tx=this.ledger.refundSale(id,txUid,quantity,request.scannerId,new Date(this.timestamp()),request.manual?'':request.sku);
   this.pendingRefunds.shift();
   return this.refundRecorded(tx);
  }

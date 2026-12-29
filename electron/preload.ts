@@ -1,7 +1,20 @@
 import {contextBridge,ipcRenderer} from 'electron';
 import type {SteamAPI,EngineEvent,SystemInfo} from './types';
 const api:SteamAPI={
+ preparationReview:buffer=>ipcRenderer.invoke('ledger:preparation-review',buffer),
+ setRefundManual:(requestId,manual)=>ipcRenderer.invoke('refund:manual',requestId,manual),
  setPreparationDirty:dirty=>ipcRenderer.send('preparation:dirty',dirty),
+ saveFilling:input=>ipcRenderer.invoke('filling:save',input),
+ receiveFilling:input=>ipcRenderer.invoke('filling:receive',input),
+ openFilling:input=>ipcRenderer.invoke('filling:open',input),
+ reviewFillingSale:(...args)=>ipcRenderer.invoke('filling:review-sale',...args),
+ confirmFillingSale:(...args)=>ipcRenderer.invoke('filling:confirm-sale',...args),
+ adjustFilling:input=>ipcRenderer.invoke('filling:adjust',input),
+ undoFillingMovement:input=>ipcRenderer.invoke('filling:undo-movement',input),
+ setFillingScanCapture:active=>ipcRenderer.send('filling:scan-capture',active),
+ setWarehouseScanner:scanner=>ipcRenderer.invoke('filling:warehouse-scanner',scanner),
+ reportKeyboardScanBlocked:()=>ipcRenderer.send('engine:keyboard-scan-blocked'),
+ onFillingBarcode:cb=>{const listener=(_event:Electron.IpcRendererEvent,barcode:string)=>cb(barcode);ipcRenderer.on('filling:barcode',listener);return()=>ipcRenderer.removeListener('filling:barcode',listener);},
  snapshot:()=>ipcRenderer.invoke('engine:snapshot'),preparation:bufferPercent=>ipcRenderer.invoke('ledger:preparation',bufferPercent),preparationDay:date=>ipcRenderer.invoke('preparation:day',date),savePreparationDay:(input,revision)=>ipcRenderer.invoke('preparation:save',input,revision),closeout:date=>ipcRenderer.invoke('ledger:closeout',date),setDebounce:ms=>ipcRenderer.invoke('system:debounce',ms),scan:(id,barcode,source)=>ipcRenderer.invoke('engine:scan',id,barcode,source),undo:(id,txUid)=>ipcRenderer.invoke('engine:undo',id,txUid),
  saveProduct:input=>ipcRenderer.invoke('products:save',input),setProductActive:(id,active)=>ipcRenderer.invoke('products:active',id,active),deleteProduct:id=>ipcRenderer.invoke('products:delete',id),recent:filter=>ipcRenderer.invoke('ledger:recent',filter),todayTransactions:filter=>ipcRenderer.invoke('ledger:today-transactions',filter),
  printSheet:paper=>ipcRenderer.invoke('sheet:print',paper),exportSheet:()=>ipcRenderer.invoke('sheet:export'),
